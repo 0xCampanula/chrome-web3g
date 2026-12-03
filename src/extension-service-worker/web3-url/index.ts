@@ -5,11 +5,13 @@ const web3Scheme = web3SchemeProtocol + '://';
 const dataScheme = 'data:';
 const httpScheme = 'http://';
 const httpsScheme = 'https://';
-const web3UrlRegex = /^web3:\/\/(?:|(?<userInfo>[^@]+)@)(?<hostname>[^:\/]+)(?:|:(?<chainId>[1-9]\d*))(?<path>|\/.*)$/i;
-// Rewritable URLs encode the chain ID as an extra subdomain label
-// (https://name.<chainId>.web3/...) instead of a TCP port, because ports
-// are limited to 65535 and many chain IDs (e.g. Sepolia 11155111) exceed that.
-const rewritableUrlRegex = /^https?:\/\/(?:|(?<userInfo>[^@]+)@)(?<hostname>[^:\/]+?)(?:\.(?<chainId>[1-9]\d*)|)\.web3(?<path>|\/.*)$/i;
+// The final numeric hostname label is the chain ID. Unlike the legacy
+// ":chainId" form, this is not mistaken for a TCP port by browsers and has
+// no 65535 limit: web3://name.11155111/path
+const web3UrlRegex = /^web3:\/\/(?:|(?<userInfo>[^@]+)@)(?!\.)(?<hostname>[^:\/]+?)(?<!\.)(?:\.(?<chainId>[1-9]\d*))?(?<path>|\/.*)$/i;
+// Rewritable URLs use the same numeric label before the fictitious TLD:
+// https://name.<chainId>.web3/...
+const rewritableUrlRegex = /^https?:\/\/(?:|(?<userInfo>[^@]+)@)(?!\.)(?<hostname>[^:\/]+?)(?<!\.)(?:\.(?<chainId>[1-9]\d*)|)\.web3(?<path>|\/.*)$/i;
 const testHttpUrl = 'https://test.null';
 const testHttpUrlLength = testHttpUrl.length;
 const fictitiousWeb3Tld = '.web3';
@@ -36,12 +38,16 @@ export class web3Url {
 		}
 		this.userInfo = matchResult.groups.userInfo ? matchResult.groups.userInfo : null;
 		this.hostname = matchResult.groups.hostname.toLowerCase();
-		this.chainId = isNaN(parseInt(matchResult.groups.chainId)) ? 1 : parseInt(matchResult.groups.chainId);
+		const parsedChainId = matchResult.groups.chainId === undefined ? 1 : Number(matchResult.groups.chainId);
+		if (!Number.isSafeInteger(parsedChainId)) {
+			throw new Error('Invalid chain ID: ' + matchResult.groups.chainId);
+		}
+		this.chainId = parsedChainId;
 		this.path = matchResult.groups.path ? matchResult.groups.path : '/';
 	}
 
 	toString(): string {
-		return web3Scheme + (this.userInfo ? (this.userInfo + '@') : '') + this.hostname + (this.chainId != 1 ? (':' + this.chainId.toString()) : '') + this.path;
+		return web3Scheme + (this.userInfo ? (this.userInfo + '@') : '') + this.hostname + (this.chainId != 1 ? ('.' + this.chainId.toString()) : '') + this.path;
 	}
 
 	toRewritable(): string {
@@ -61,7 +67,7 @@ export class web3Url {
 		if (href.startsWith('//')) {
 			return new web3Url(web3SchemeProtocol + ':' + href);
 		}
-		const urlRoot = web3Scheme + (this.userInfo ? (this.userInfo + '@') : '') + this.hostname + (this.chainId != 1 ? (':' + this.chainId.toString()) : '');
+		const urlRoot = web3Scheme + (this.userInfo ? (this.userInfo + '@') : '') + this.hostname + (this.chainId != 1 ? ('.' + this.chainId.toString()) : '');
 		if (href.startsWith('/')) {
 			return new web3Url(urlRoot + href);
 		}

@@ -6,8 +6,14 @@ class chainConfigs {
 	domInitialized = false;
 	allChainsExpanded = false;
 	tasks: (() => Promise<any>)[] = [];
+	// Pending task-pump timer, null while the queue is idle.
+	taskTimer: ReturnType<typeof setTimeout> = null;
+	// Number of chains that are latency-measured at the same time by the
+	// automatic configuration.
+	autoConfigConcurrency = 6;
 
 	processTasks = async () => {
+		this.taskTimer = null;
 		if (this.tasks.length > 0) {
 			const startTime = Date.now();
 			while (this.tasks.length > 0 && (Date.now() - startTime) < 10) {
@@ -15,11 +21,23 @@ class chainConfigs {
 				await thisTask();
 			}
 		}
+		// Keep pumping only while work is queued: an idle page must not keep a
+		// polling timer alive.
 		if (this.tasks.length > 0) {
-			setTimeout(this.processTasks, 10);
-		} else {
-			setTimeout(this.processTasks, 100);
+			this.scheduleTasks(10);
 		}
+	}
+
+	scheduleTasks = (delayMS: number = 0) => {
+		if (this.taskTimer !== null) {
+			return;
+		}
+		this.taskTimer = setTimeout(this.processTasks, delayMS);
+	}
+
+	enqueueTask = (task: () => Promise<any>) => {
+		this.tasks.push(task);
+		this.scheduleTasks();
 	}
 
 	initializeDOMRow = async (chainRow: JQuery) => {
@@ -141,11 +159,27 @@ class chainConfigs {
 		for (let chainConfig of nonCriticalChainConfigs) {
 			chainConfigs.push(chainConfig);
 		}
+		// Keep the existing order within each network group.
+		chainConfigs = [
+			...chainConfigs.filter(chainConfig => !chainConfig.Testnet),
+			...chainConfigs.filter(chainConfig => chainConfig.Testnet),
+		];
 		let alternate = false;
+		let lastNetworkType: boolean | null = null;
 		let lastWasCritical = true;
 		let allChainRows: JQuery[] = [];
 		let nonCriticalRows: JQuery[] = [];
 		for (let chainConfig of chainConfigs) {
+			if (lastNetworkType === null || chainConfig.Testnet !== lastNetworkType) {
+				const groupRow = $('<tr class="chain-network-group"/>');
+				groupRow.attr('data-network', chainConfig.Testnet ? 'testnet' : 'mainnet');
+				const groupCell = $('<td colspan="3"/>');
+				groupCell.text(chainConfig.Testnet ? '测试网' : '主网');
+				groupRow.append(groupCell);
+				chainConfigTable.append(groupRow);
+				lastNetworkType = chainConfig.Testnet;
+				alternate = false;
+			}
 			if (!chainConfig.Critical && lastWasCritical) {
 				let transitionRow = $('<tr class="critical-to-not-critical"/>');
 				let transitionCell = $('<td colspan="3"/>');
@@ -186,7 +220,7 @@ class chainConfigs {
 				}
 			});
 		}
-		setTimeout(this.processTasks, 1000);
+		this.scheduleTasks(1000);
 		this.domInitialized = true;
 	}
 
@@ -223,7 +257,12 @@ class chainConfigs {
 		// not-critical rows are hidden by default in CSS: show it explicitly.
 		let chainRow = $('<tr class="chain-config-row not-critical table-odd"/>');
 		chainRow.attr('data-chain-id', chainConfig.ChainID.toString());
-		$('#chain-configs-tbody').append(chainRow);
+		const testnetGroup = $('#chain-configs-tbody tr.chain-network-group[data-network="testnet"]');
+		if (!chainConfig.Testnet && testnetGroup.length > 0) {
+			chainRow.insertBefore(testnetGroup);
+		} else {
+			$('#chain-configs-tbody').append(chainRow);
+		}
 		chainRow.show();
 		await this.initializeDOMRow(chainRow);
 	}
@@ -278,7 +317,7 @@ class chainConfigs {
 				addProviderTextbox.removeClass('displayed');
 				addProviderTextbox.addClass('hidden');
 				addProviderButton.show();
-				this.tasks.push(async () => {
+				this.enqueueTask(async () => {
 					this.initializeDOMRow(chainRow);
 				});
 			}
@@ -305,7 +344,7 @@ class chainConfigs {
 		const selectedUrl = (providerSelect.val() as string) || null;
 		chainConfig.setEndpoints(selectedUrl === null ? [] : [selectedUrl]);
 		await config.setChainConfig(chainConfig);
-		this.tasks.push(async () => {
+		this.enqueueTask(async () => {
 			this.initializeDOMRow(chainRow);
 		});
 	}
@@ -370,9 +409,30 @@ class chainConfigs {
 			chainConfig.setEndpoints([chainConfig.DefaultEndpoints[0]]);
 		}
 		await config.setChainConfig(chainConfig);
-		this.tasks.push(async () => {
+		this.enqueueTask(async () => {
 			this.initializeDOMRow(chainRow);
 		});
+	}
+
+	// Runs worker over items with at most limit concurrent workers, so the
+	// automatic configuration does not fire one latency probe per chain and
+	// endpoint at once (chains x endpoints requests in parallel).
+	runWithConcurrency = async (items: JQuery[], limit: number, worker: (item: JQuery) => Promise<void>) => {
+		let nextIndex = 0;
+		const runners: Promise<void>[] = [];
+		const runnerCount = Math.min(limit, items.length);
+		for (let i = 0; i < runnerCount; i++) {
+			runners.push((async () => {
+				while (true) {
+					const currentIndex = nextIndex++;
+					if (currentIndex >= items.length) {
+						return;
+					}
+					await worker(items[currentIndex]);
+				}
+			})());
+		}
+		await Promise.all(runners);
 	}
 
 	useAllPublicEndpointsForAllChains = async (event: Event, allChainRows: JQuery[]) => {
@@ -384,7 +444,7 @@ class chainConfigs {
 		button.prop('disabled', true);
 		button.text('测速中...');
 		try {
-			await Promise.all(allChainRows.map((chainRow) => this.pickFastestEndpoint(chainRow)));
+			await this.runWithConcurrency(allChainRows, this.autoConfigConcurrency, (chainRow) => this.pickFastestEndpoint(chainRow));
 		} finally {
 			button.prop('disabled', false);
 			button.text(originalText);

@@ -26,6 +26,31 @@ const criticalChainIDs: number[] = [
 	43113,    // Avalanche Fuji Testnet
 	11155111, // Sepolia
 	100011,   // QuarkChain L2
+	100,      // Gnosis
+	8453,     // Base
+	169,      // Manta Pacific
+	4326,     // MegaETH
+	5000,     // Mantle
+	59144,    // Linea
+	324,      // zkSync
+	36900,    // ADI Chain
+	167000,   // Taiko
+	1027303,  // Facet
+	232,      // Lens
+	1875,     // Whitechain
+	480,      // World Chain
+	2020,     // Ronin
+	1088,     // Metis Andromeda
+	1868,     // Soneium
+	3344,     // Pentagon Chain
+	1890,     // Lightlink Phoenix
+	97741,    // Pepe Unchained V2
+	660279,   // Xai
+	466,      // AppChain
+	550,      // Towns
+	33979,    // Funki
+	1030,     // Conflux eSpace
+	1829,     // PlayBlock
 ];
 
 // Bundled icon file per chain short name (served by options-handler under
@@ -40,6 +65,31 @@ const chainIconFiles: {[shortName: string]: string} = {
 	'bnb':    'bnb.webp',
 	'bnbt':   'bnb.webp',
 	'qkc-l2': 'qkc.webp',
+	'gno':    'gno.webp',
+	'base':   'base.webp',
+	'mantle': 'mantle.webp',
+	'zksync': 'zksync.webp',
+	'manta': 'manta.png',
+	'megaeth': 'megaeth.jpg',
+	'linea': 'linea.svg',
+	'adi': 'adi.svg',
+	'tko-mainnet': 'tko-mainnet.png',
+	'facet': 'facet.png',
+	'lens': 'lens.jpg',
+	'wch': 'wch.png',
+	'wc': 'wc.png',
+	'ron': 'ron.png',
+	'metis-andromeda': 'metis-andromeda.jpg',
+	'soneium': 'soneium.jpg',
+	'pentagonchain': 'pentagonchain.png',
+	'lightlink_phoenix': 'lightlink_phoenix.png',
+	'pepuv2': 'pepuv2.png',
+	'xai': 'xai.jpg',
+	'appchain': 'appchain.svg',
+	'river': 'river.svg',
+	'funki': 'funki.png',
+	'cfx': 'cfx.png',
+	'playblock': 'playblock.png',
 };
 
 interface ChainConfigData {
@@ -86,6 +136,7 @@ export class ChainConfig {
 	ShortName: string;
 	Configured: boolean;
 	Critical: boolean;
+	Testnet: boolean;
 	// True when the chain was added by the user and is not part of the
 	// built-in chain list. Custom chains can be removed from the options page.
 	Custom: boolean;
@@ -103,6 +154,9 @@ export class ChainConfig {
 		this.DefaultEndpoints = defaultEndpoints;
 		this.DefaultChainData = defaultData;
 		this.Critical = criticalChainIDs.includes(this.ChainID);
+		// Built-in testnets and similarly named custom chains are grouped
+		// separately on the options page.
+		this.Testnet = /testnet|sepolia|fuji/i.test(defaultData.name);
 	}
 
 	configData = (): ChainConfigData => {
@@ -156,14 +210,25 @@ export class Config {
 	hasOpenedOptionsPageData = false;
 	chainConfigs: ChainConfig[];
 	chainConfigsByID: ChainConfigMapping;
+	// Cached initialization run. Every caller awaits the same promise, so
+	// concurrent callers cannot race into a partially loaded configuration and
+	// the storage listener below is registered exactly once.
+	protected initialization: Promise<void> = null;
 
 	constructor() {
 		this.chainConfigs = [];
 	}
-	protected initialize = async () => {
-		if (this.initialized) {
-			return;
+	protected initialize = async (): Promise<void> => {
+		if (this.initialization === null) {
+			this.initialization = this.initializeOnce().catch((e) => {
+				// Never cache a failed initialization: the next caller retries.
+				this.initialization = null;
+				throw e;
+			});
 		}
+		return this.initialization;
+	}
+	protected initializeOnce = async (): Promise<void> => {
 		const confBits = await chrome.storage.local.get({[keyVersion]: null});
 		if (confBits[keyVersion] === null) {
 			const initialConfig: ConfigData = {
@@ -277,18 +342,28 @@ export class Config {
 	}
 	setChainConfig = async (chainConfig: ChainConfig) => {
 		await this.initialize();
-		const existing = this.chainConfigsByID[chainConfig.ChainID];
-		if (!existing) {
-			this.chainConfigs.push(chainConfig);
-		} else {
-			for (let i in this.chainConfigs) {
-				if (this.chainConfigs[i].ChainID == chainConfig.ChainID) {
-					this.chainConfigs[i] = chainConfig;
-					break;
-				}
+		// Merge into the object currently held by this config instead of
+		// replacing it: the caller may have read the chain config a while ago
+		// (e.g. a latency measurement finished after the user picked another
+		// RPC endpoint), and writing the stale object back would silently
+		// discard that newer choice.
+		let current: ChainConfig = null;
+		for (let chainConfigsEntry of this.chainConfigs) {
+			if (chainConfigsEntry.ChainID == chainConfig.ChainID) {
+				current = chainConfigsEntry;
+				break;
 			}
 		}
-		this.chainConfigsByID[chainConfig.ChainID] = chainConfig;
+		if (current === null) {
+			this.chainConfigs.push(chainConfig);
+			this.chainConfigsByID[chainConfig.ChainID] = chainConfig;
+		} else {
+			if (current !== chainConfig) {
+				current.setEndpoints([...chainConfig.RPCEndpoints]);
+				current.Configured = chainConfig.Configured;
+			}
+			this.chainConfigsByID[chainConfig.ChainID] = current;
+		}
 		await this.save();
 	}
 	addCustomChain = async (chainID: number, chainName: string, rpcEndpoints: string[]): Promise<ChainConfig> => {

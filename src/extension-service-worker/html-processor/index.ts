@@ -11,6 +11,8 @@ const web3StylesheetScheme = 'web3stylesheet://';
 const web3FaviconScheme = 'web3favicon://';
 const htmlTagRegex = /<html(?:\s[^>]*)?>/i;
 const headTagRegex = /<head(?:\s[^>]*)?>/i;
+// Leading doctype, optionally preceded by whitespace/comments only.
+const doctypePrefixRegex = /^\s*(?:<!--[\s\S]*?-->\s*)*<!doctype[^>]*>/i;
 const baseTagRegexGlobal = /<base(?:\s[^>]*)?>/gi;
 const linkTagRegexGlobal = /<link(|\s[^>]*)>/gi;
 const scriptTagRegexGlobal = /<script((?:\s[^>]*)?)>((?:(?!<\/script).)*?)<\/script\s*>/sgi;
@@ -146,21 +148,40 @@ export class htmlProcessor {
 		code = code.replaceAll(baseTagRegexGlobal, '');
 		code = code.replaceAll(linkTagRegexGlobal, this.processHTMLLinkTag);
 		code = code.replaceAll(scriptTagRegexGlobal, this.processHTMLScriptTag);
-		const injectedTags = this.baseTag() + this.initJavaScriptTag() + this.faviconTag();
 		const headMatch = code.match(headTagRegex);
-		if (headMatch) {
-			let insertIndex = headMatch.index + headMatch[0].length;
-			code = code.substring(0, insertIndex) + injectedTags + code.substring(insertIndex);
-		} else {
-			const htmlMatch = code.match(htmlTagRegex);
-			if (htmlMatch) {
-				let insertIndex = htmlMatch.index + htmlMatch[0].length;
-				code = code.substring(0, insertIndex) + injectedTags + code.substring(insertIndex);
-			} else {
-				code = '<html><head>' + injectedTags + '</head>' + code + '</html>';
-			}
+		const htmlMatch = code.match(htmlTagRegex);
+		// Scripts placed before the <head> open tag are the only on-chain code
+		// that could run before the injected init script. They are pulled out
+		// of the preamble and re-emitted right behind the init script: the same
+		// code still runs, but only after the init script installed its guards.
+		let preambleScripts: string[] = [];
+		if (headMatch && headMatch.index > 0) {
+			const preamble = code.substring(0, headMatch.index);
+			code = preamble.replace(scriptTagRegexGlobal, (scriptTag: string): string => {
+				preambleScripts.push(scriptTag);
+				return '';
+			}) + code.substring(headMatch.index);
 		}
-		return code;
+		// The chain's own <html> and <head> open tags are dropped: the injected
+		// tags open both elements implicitly, and a later <html>/<head> start
+		// tag would close the still-open <head> early, dropping the page's own
+		// head content into <body>. The <html> attributes are carried over.
+		let htmlAttributes = '';
+		if (htmlMatch) {
+			htmlAttributes = htmlMatch[0].substring('<html'.length, htmlMatch[0].length - 1);
+			code = code.replace(htmlMatch[0], '');
+		}
+		if (headMatch) {
+			code = code.replace(headMatch[0], '');
+		}
+		const injectedTags = '<html' + htmlAttributes + '>'
+			+ this.baseTag() + this.initJavaScriptTag() + this.faviconTag()
+			+ preambleScripts.join('');
+		// The injected tags go in front of every on-chain tag; only the doctype
+		// stays ahead of them, so the document keeps standards mode.
+		const doctypeMatch = code.match(doctypePrefixRegex);
+		const insertIndex = doctypeMatch ? doctypeMatch[0].length : 0;
+		return code.substring(0, insertIndex) + injectedTags + code.substring(insertIndex);
 	}
 }
 

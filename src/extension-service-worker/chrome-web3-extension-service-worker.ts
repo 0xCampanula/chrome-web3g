@@ -46,6 +46,35 @@ const optionsUrl = 'options';
 // Query marker distinguishing a media element's raw-stream request from the
 // top-level navigation that received the player page (see serveWeb3Request).
 const mediaRawMarker = 'web3raw=1';
+// Cache policy. HTML is rewritten per request (and may be replaced on chain at
+// any time), so it must be revalidated instead of being served from the HTTP
+// cache for half an hour; other resources keep the previous short lifetime.
+const htmlCacheControl = 'no-cache';
+const defaultCacheControl = 'max-age=1800';
+// The origin all extension pages (web3:// HTML, the options page) run on. It is
+// the only origin the cross-origin proxy hands out CORS grants to.
+const chromeExtensionOrigin = chromeExtensionPrefix.substring(0, chromeExtensionPrefix.length - 1);
+// Fixed whitelists for the cross-origin proxy: request headers the preflight
+// allows, and response headers exposed to extension pages.
+const corsAllowedRequestHeaders = 'content-type, authorization, x-requested-with, x-api-key, x-csrf-token';
+const corsExposedResponseHeaders = 'content-type, content-length, etag, last-modified';
+// Headers describing the upstream transfer that are never forwarded: the body
+// we serve is rebuilt (sniffed and re-streamed, or rewritten HTML), so they
+// would describe the wrong message. content-length is not listed here: the
+// streaming and media (206) paths pass the body through unchanged and need it;
+// rewritten bodies drop it explicitly in serveWeb3Result.
+const blockedResponseHeaders = new Set<string>([
+	'transfer-encoding',
+	'connection',
+	'keep-alive',
+	'proxy-connection',
+	'upgrade',
+	'trailer',
+	'content-encoding',
+]);
+// Limits for web3scripturl:// fetches of external (non-web3) scripts.
+const externalScriptTimeoutMS = 15000;
+const externalScriptMaxBytes = 5 * 1024 * 1024;
 
 // Web3 URL client.
 const client = new web3Client();
@@ -53,8 +82,8 @@ const client = new web3Client();
 // Creates an HTTP Response object with the given body, response code, and HTTP headers.
 function makeResponse(body: httpBody, responseCode: number, headers: httpHeaders): Response {
 	let responseHeaders: httpHeaders = {
-		'cache-control': 'max-age=1800',
-		'content-security-policy': "default-src * self blob: data: gap:; style-src * self 'unsafe-inline' blob: data: gap:; script-src * 'self' 'unsafe-eval' 'unsafe-inline' blob: data: gap:; object-src * 'self' blob: data: gap:; img-src * self 'unsafe-inline' blob: data: gap:; connect-src self * 'unsafe-inline' blob: data: gap:; frame-src * self blob: data: gap:; worker-src * self blob: data: gap:;",
+		'cache-control': defaultCacheControl,
+		'content-security-policy': "default-src * self blob: data: gap:; style-src * self 'unsafe-inline' blob: data: gap:; script-src * 'self' 'unsafe-eval' 'unsafe-inline' blob: data: gap:; object-src * 'self' blob: data: gap:; img-src * self 'unsafe-inline' blob: data: gap:; connect-src self * 'unsafe-inline' blob: data: gap:; frame-src * blob: data: gap:; worker-src * self blob: data: gap:;",
 		'content-type': 'application/octet-stream',
 	};
 	for (let i in headers) {
@@ -85,6 +114,38 @@ async function readAllStream(stream: ReadableStream): Promise<string> {
 		}
 	}
 	result += decoder.decode();
+	return result;
+}
+
+// Reads a stream into a string, aborting once maxBytes has been exceeded. The
+// stream is canceled in every case, so an oversized or endless response cannot
+// exhaust the service worker's memory.
+async function readStreamTextLimited(stream: ReadableStream | null, maxBytes: number): Promise<string> {
+	if (stream == null) {
+		return '';
+	}
+	const reader = stream.getReader();
+	const decoder = new TextDecoder();
+	let result = '';
+	let received = 0;
+	try {
+		while (true) {
+			const read = await reader.read();
+			if (read.done) {
+				break;
+			}
+			if (read.value !== undefined && read.value !== null) {
+				received += read.value.length;
+				if (received > maxBytes) {
+					throw new Error('response body exceeds the ' + maxBytes + ' byte limit');
+				}
+				result += decoder.decode(read.value, {'stream': true});
+			}
+		}
+		result += decoder.decode();
+	} finally {
+		reader.cancel().catch(() => {});
+	}
 	return result;
 }
 
@@ -270,12 +331,16 @@ function parseRangeStart(rangeHeader: string | null): number {
 // If processors are given, they will be run over the response body.
 async function serveWeb3Result(result: web3FetchResult, forceMime: string, processors: bodyProcessor[]): Promise<Response> {
 	let body: httpBody = result.output;
+	// Whether the body differs from what the chain returned. Rewritten bodies
+	// must not keep the upstream content-length (and must not be cached).
+	let bodyRewritten = false;
 	if (processors != null) {
 		let stringBody = await readAllStream(body);
 		for (let processor of processors) {
 			stringBody = processor(stringBody);
 		}
 		body = new TextEncoder().encode(stringBody);
+		bodyRewritten = true;
 	}
 	let httpCode = 200;
 	if (result.httpCode != null && result.httpCode != 0) {
@@ -283,7 +348,19 @@ async function serveWeb3Result(result: web3FetchResult, forceMime: string, proce
 	}
 	let headers: httpHeaders = {};
 	for (let header in result.httpHeaders) {
-		headers[header.toLowerCase()] = result.httpHeaders[header];
+		const headerName = header.toLowerCase();
+		// Transfer-describing headers are dropped: they belong to the upstream
+		// message, not to the body we are building here.
+		if (blockedResponseHeaders.has(headerName)) {
+			continue;
+		}
+		headers[headerName] = result.httpHeaders[header];
+	}
+	if (bodyRewritten) {
+		// The chain's content-length no longer matches the rewritten body, and
+		// a rewritten page may change on chain at any time.
+		delete headers['content-length'];
+		headers['cache-control'] = htmlCacheControl;
 	}
 	if (forceMime !== null && forceMime !== '') {
 		headers['content-type'] = forceMime;
@@ -402,7 +479,16 @@ async function serveWeb3Request(w3url: web3Url, request?: Request, mediaRawReque
 	// inspect the real bytes. The stream is tee'd so the body can still be
 	// streamed through afterwards.
 	const streamForks = result.output.tee();
-	const sniffedBytes = await readStreamPrefix(streamForks[0], 4096);
+	let sniffedBytes: Uint8Array;
+	try {
+		sniffedBytes = await readStreamPrefix(streamForks[0], 4096);
+	} catch (e) {
+		// A failed sniff (e.g. the upstream stream errors mid-read) must not
+		// reject respondWith(): drop both forks and render the error page.
+		streamForks[0].cancel().catch(() => {});
+		streamForks[1].cancel().catch(() => {});
+		return serveWeb3Error(e);
+	}
 	result.output = streamForks[1];
 	const sniffed = new TextDecoder().decode(sniffedBytes);
 	if (developmentMode()) {
@@ -420,6 +506,7 @@ async function serveWeb3Request(w3url: web3Url, request?: Request, mediaRawReque
 			const mediaUrl = request.url + (request.url.includes('?') ? '&' : '?') + mediaRawMarker;
 			return makeResponse(makeMediaPlayerPage(mediaMime, w3url.path, mediaUrl), 200, {
 				'content-type': 'text/html; charset=utf-8',
+				'cache-control': htmlCacheControl,
 			});
 		}
 	}
@@ -442,27 +529,60 @@ async function serveWeb3Request(w3url: web3Url, request?: Request, mediaRawReque
 	return serveWeb3Result(result, mimeType, null);
 }
 
+// Returns whether the request was issued by one of our own extension pages,
+// i.e. whether its Origin is this extension's origin.
+function isExtensionOriginRequest(request: Request | undefined): boolean {
+	if (request == null) {
+		return false;
+	}
+	const origin = request.headers.get('origin');
+	return origin != null && origin.toLowerCase() == chromeExtensionOrigin.toLowerCase();
+}
+
+// Adds "origin" to a response's Vary header without dropping the upstream
+// value: the CORS headers depend on the request origin, so caches must not
+// reuse an entry across origins.
+function addVaryOrigin(headers: Headers) {
+	const vary = headers.get('vary');
+	if (vary == null || vary.trim() == '') {
+		headers.set('vary', 'origin');
+		return;
+	}
+	const hasOrigin = vary.toLowerCase().split(',').some((token) => token.trim() == 'origin' || token.trim() == '*');
+	if (!hasOrigin) {
+		headers.set('vary', vary + ', origin');
+	}
+}
+
 // Serves an extension request for the https:// or http:// URL scheme.
 // Extension pages run on the extension origin, and their cross-origin
 // subresource fetches (RPC calls, external APIs) are intercepted by this SW:
-// the browser still evaluates the responses against CORS policy, so every
-// proxied response carries permissive CORS headers. Unlike the page's fetch,
-// the SW's own fetch is exempt from CORS for hosts covered by
+// the browser still evaluates the responses against CORS policy, so proxied
+// responses carry CORS headers -- but only for requests coming from the
+// extension origin itself. Any other origin gets no grant, so the proxy cannot
+// be used to read arbitrary hosts on behalf of a remote page. Unlike the
+// page's fetch, the SW's own fetch is exempt from CORS for hosts covered by
 // host_permissions, which is what makes the proxy work at all.
 async function serveHttpRequest(extReq: extRequest): Promise<Response> {
+	const fromExtension = isExtensionOriginRequest(extReq.request);
 	// CORS preflight: answer here. RPC gateways and most plain HTTP servers
 	// do not respond to OPTIONS, and without this the browser never sends
 	// the actual POST the page asked for.
 	if (extReq.request != null && extReq.request.method == 'OPTIONS') {
-		const preflightHeaders: httpHeaders = {
-			'access-control-allow-origin': '*',
-			'access-control-allow-methods': 'GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS',
-			'access-control-max-age': '86400',
-		};
-		const requestedHeaders = extReq.request.headers.get('access-control-request-headers');
-		if (requestedHeaders != null) {
-			preflightHeaders['access-control-allow-headers'] = requestedHeaders;
+		if (!fromExtension) {
+			return makeResponse('cross-origin proxy is limited to the extension origin', 403, {
+				'content-type': 'text/plain; charset=utf-8',
+			});
 		}
+		// Fixed whitelist instead of reflecting the requested headers: the
+		// proxy only needs to carry the usual RPC/API request headers.
+		const preflightHeaders: httpHeaders = {
+			'access-control-allow-origin': chromeExtensionOrigin,
+			'access-control-allow-methods': 'GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS',
+			'access-control-allow-headers': corsAllowedRequestHeaders,
+			'access-control-max-age': '86400',
+			'vary': 'origin',
+		};
 		return makeResponse('', 204, preflightHeaders);
 	}
 	// Pass the original request through untouched (method, headers, body).
@@ -473,18 +593,29 @@ async function serveHttpRequest(extReq: extRequest): Promise<Response> {
 			? await fetch(extReq.request)
 			: await fetch(extReq.url, {'method': 'GET', 'redirect': 'follow'});
 		const headers = new Headers(upstream.headers);
-		headers.set('access-control-allow-origin', '*');
-		headers.set('access-control-expose-headers', '*');
+		if (fromExtension) {
+			headers.set('access-control-allow-origin', chromeExtensionOrigin);
+			headers.set('access-control-expose-headers', corsExposedResponseHeaders);
+			addVaryOrigin(headers);
+		} else {
+			headers.delete('access-control-allow-origin');
+			headers.delete('access-control-expose-headers');
+		}
 		return new Response(upstream.body, {
 			'status': upstream.status,
 			'statusText': upstream.statusText,
 			'headers': headers,
 		});
 	} catch (e) {
-		return makeResponse('upstream fetch failed: ' + e, 502, {
+		const errorHeaders: httpHeaders = {
 			'content-type': 'text/plain; charset=utf-8',
-			'access-control-allow-origin': '*',
-		});
+		};
+		if (fromExtension) {
+			errorHeaders['access-control-allow-origin'] = chromeExtensionOrigin;
+			errorHeaders['access-control-expose-headers'] = corsExposedResponseHeaders;
+			errorHeaders['vary'] = 'origin';
+		}
+		return makeResponse('upstream fetch failed: ' + e, 502, errorHeaders);
 	}
 }
 
@@ -504,32 +635,40 @@ async function serveWeb3ScriptURLRequest(extReq: extRequest): Promise<Response> 
 		}
 		return makeWeb3Response(client.fetchUrl(w3url), 'text/javascript', null);
 	}
-	if (!decodedUrl.startsWith(httpsScheme) && !decodedUrl.startsWith(httpScheme)) {
+	if (!decodedUrl.startsWith(httpsScheme)) {
+		// Plain http (and every other scheme) is refused: on-chain HTML must
+		// not be able to load scripts over an unauthenticated transport.
 		if (developmentMode()) {
-			console.log('Got invalid URL: encoded=', encodedUrl, '; decoded=', decodedUrl);
+			console.log('Got insecure or invalid URL: encoded=', encodedUrl, '; decoded=', decodedUrl);
 		}
-		return makeResponse('invalid URL: ' + encodedUrl, 501, {
+		return makeResponse('insecure or invalid URL: ' + encodedUrl, 501, {
 			'content-type': 'text/plain',
 		});
 	}
 	if (developmentMode()) {
-		console.log('Serving HTTP script URL request:', decodedUrl);
+		console.log('Serving HTTPS script URL request:', decodedUrl);
 	}
 	// No explicit 'mode': hosts covered by host_permissions are exempted
-	// from CORS checks for the extension origin.
-	const scriptRequest = fetch(decodedUrl, {
-		'method': 'GET',
-		'redirect': 'follow',
-	});
-	let result: Response;
+	// from CORS checks for the extension origin. The fetch is bounded in time
+	// and in body size, so a hanging or huge response cannot stall the worker.
+	const controller = new AbortController();
+	const timeout = setTimeout(() => controller.abort(), externalScriptTimeoutMS);
 	let scriptBody: string;
 	try {
-		result = await scriptRequest;
-		scriptBody = await result.text();
+		const result = await fetch(decodedUrl, {
+			'method': 'GET',
+			'redirect': 'follow',
+			'signal': controller.signal,
+		});
+		if (!result.ok) {
+			return makeResponse('script fetch failed: HTTP ' + result.status, 502, {
+				'content-type': 'text/plain',
+			});
+		}
+		scriptBody = await readStreamTextLimited(result.body, externalScriptMaxBytes);
 	} catch (e) {
 		if (developmentMode()) {
-			// For development purposes:
-			throw e;
+			console.error('Script URL fetch failed:', e);
 		}
 		let errorMessage = String(e);
 		if (e instanceof Error) {
@@ -538,8 +677,10 @@ async function serveWeb3ScriptURLRequest(extReq: extRequest): Promise<Response> 
 		return makeResponse(errorMessage, 502, {
 			'content-type': 'text/plain',
 		});
+	} finally {
+		clearTimeout(timeout);
 	}
-	return makeResponse(scriptBody, result.status, {
+	return makeResponse(scriptBody, 200, {
 		'content-type': 'text/javascript',
 	});
 }
@@ -557,7 +698,17 @@ async function serveWeb3ScriptInlineRequest(extReq: extRequest): Promise<Respons
 async function serveWeb3ScriptInitRequest(extReq: extRequest): Promise<Response> {
 	const encodedUrl = extReq.url.substring(web3ScriptInitScheme.length);
 	const decodedUrl = Base64.decode(encodedUrl);
-	const w3url = new web3Url(decodedUrl);
+	let w3url: web3Url;
+	try {
+		w3url = new web3Url(decodedUrl);
+	} catch (e) {
+		if (developmentMode()) {
+			console.log('Invalid init script URL:', decodedUrl, e);
+		}
+		return makeResponse('invalid web3 init script URL', 400, {
+			'content-type': 'text/plain',
+		});
+	}
 	return makeResponse(new initScript(w3url).render(), 200, {
 		'content-type': 'text/javascript',
 	});
@@ -589,9 +740,20 @@ async function serveWeb3FaviconRequest(extReq: extRequest): Promise<Response> {
 	const pngIconPromise = client.fetchUrl(origin.resolve('/favicon.png'));
 	const icoIconPromise = client.fetchUrl(origin.resolve('/favicon.ico'));
 	// Whichever icon fetch succeeds first wins; Promise.any rejects only when
-	// both failed, in which case there is no favicon to serve.
+	// both failed, in which case there is no favicon to serve. The losing
+	// candidate's stream is canceled: nobody would ever read it, and a tee'd
+	// or chunked stream left unread keeps buffering.
+	let winner: web3FetchResult = null;
+	const candidates = [pngIconPromise, icoIconPromise].map((candidate) => candidate.then((result) => {
+		if (winner === null) {
+			winner = result;
+		} else {
+			result.output.cancel().catch(() => {});
+		}
+		return result;
+	}));
 	try {
-		const result = await Promise.any([pngIconPromise, icoIconPromise]);
+		const result = await Promise.any(candidates);
 		return makeWeb3Response(Promise.resolve(result), null, null);
 	} catch (e) {
 		return makeResponse('', 404, {});
@@ -685,7 +847,9 @@ async function handleRequest(request: Request): Promise<Response> {
 
 // Handle fetch event in the extension service worker.
 self.addEventListener('fetch', (event: FetchEvent) => {
-	event.respondWith(handleRequest(event.request));
+	// Last-resort safety net: an unexpected rejection would reject
+	// respondWith() and surface as an opaque browser-level ERR_FAILED.
+	event.respondWith(handleRequest(event.request).catch((e) => serveWeb3Error(e)));
 });
 
 // Handle omnibox input events to support the "web3" omnibox keyword.

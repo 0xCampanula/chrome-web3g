@@ -63,6 +63,12 @@ body {
 	tr.chain-config-row.not-critical.not-configured.table-even {
 		background-color: rgb(255, 252, 248);
 	}
+	tr.chain-network-group td {
+		padding: .75em .5em .35em;
+		font-weight: 600;
+		background-color: rgb(233, 236, 239);
+		border-top: 2px solid rgb(206, 212, 218);
+	}
 	tr.critical-to-not-critical {
 		text-align: center;
 	}
