@@ -75,12 +75,17 @@ const blockedResponseHeaders = new Set<string>([
 // Limits for web3scripturl:// fetches of external (non-web3) scripts.
 const externalScriptTimeoutMS = 15000;
 const externalScriptMaxBytes = 5 * 1024 * 1024;
+// HTML is rewritten in memory, so an unbounded page body would exhaust the
+// worker. Past this limit the page is reported as an error instead of being
+// served: forwarding it unrewritten would leave chain-controlled markup
+// running on the extension origin without the injected init script.
+const htmlMaxRewriteBytes = 8 * 1024 * 1024;
 
 // Web3 URL client.
 const client = new web3Client();
 
 // Creates an HTTP Response object with the given body, response code, and HTTP headers.
-function makeResponse(body: httpBody, responseCode: number, headers: httpHeaders): Response {
+function makeResponse(body: httpBody | null, responseCode: number, headers: httpHeaders): Response {
 	let responseHeaders: httpHeaders = {
 		'cache-control': defaultCacheControl,
 		'content-security-policy': "default-src * self blob: data: gap:; style-src * self 'unsafe-inline' blob: data: gap:; script-src * 'self' 'unsafe-eval' 'unsafe-inline' blob: data: gap:; object-src * 'self' blob: data: gap:; img-src * self 'unsafe-inline' blob: data: gap:; connect-src self * 'unsafe-inline' blob: data: gap:; frame-src * blob: data: gap:; worker-src * self blob: data: gap:;",
@@ -88,6 +93,17 @@ function makeResponse(body: httpBody, responseCode: number, headers: httpHeaders
 	};
 	for (let i in headers) {
 		responseHeaders[i.toLowerCase()] = headers[i];
+	}
+	// Error responses describe one failed attempt (an unreachable chain, a dead
+	// endpoint): caching them would keep serving the stale failure after the
+	// problem is fixed.
+	if (responseCode >= 400) {
+		responseHeaders['cache-control'] = 'no-store';
+	}
+	// 204/304/205 are null-body statuses: the Response constructor throws a
+	// TypeError when one of them carries a body (even an empty string).
+	if (responseCode == 204 || responseCode == 205 || responseCode == 304) {
+		body = null;
 	}
 	let responseOptions: ResponseInit = {
 		'status': responseCode,
@@ -98,34 +114,18 @@ function makeResponse(body: httpBody, responseCode: number, headers: httpHeaders
 	return new Response(body, responseOptions);
 }
 
-// Reads a stream fully, decoding it incrementally to avoid intermediate
-// full-body copies (chunk array -> Buffer.concat -> slice -> string).
-async function readAllStream(stream: ReadableStream): Promise<string> {
-	const reader = stream.getReader();
-	const decoder = new TextDecoder();
-	let result = '';
-	while (true) {
-		const read = await reader.read();
-		if (read.done) {
-			break;
-		}
-		if (read.value !== undefined && read.value !== null) {
-			result += decoder.decode(read.value, {'stream': true});
-		}
-	}
-	result += decoder.decode();
-	return result;
-}
-
 // Reads a stream into a string, aborting once maxBytes has been exceeded. The
 // stream is canceled in every case, so an oversized or endless response cannot
 // exhaust the service worker's memory.
-async function readStreamTextLimited(stream: ReadableStream | null, maxBytes: number): Promise<string> {
+async function readStreamTextLimited(stream: ReadableStream | null, maxBytes: number, charset = 'utf-8'): Promise<string> {
 	if (stream == null) {
 		return '';
 	}
 	const reader = stream.getReader();
-	const decoder = new TextDecoder();
+	// charset controls how the (possibly non-UTF-8) upstream bytes are decoded
+	// before rewriting; TextDecoder buffers partial multi-byte sequences across
+	// chunks via the {stream: true} flag below.
+	const decoder = new TextDecoder(charset);
 	let result = '';
 	let received = 0;
 	try {
@@ -181,6 +181,99 @@ async function readStreamPrefix(stream: ReadableStream, maxBytes: number): Promi
 		reader.cancel().catch(() => {});
 	}
 	return result;
+}
+
+// Returns the mime type without its parameters, in lower case: chains send
+// "text/html; charset=utf-8" and "TEXT/HTML" as often as the bare type, and an
+// exact string compare would miss them.
+function normalizeMimeType(mimeType: string | null): string {
+	if (mimeType == null) {
+		return '';
+	}
+	return mimeType.split(';')[0].trim().toLowerCase();
+}
+
+// Returns whether the chain declared an HTML mime type. Note that chunked
+// storage reports text/html by default for files without a known extension,
+// so this alone does not prove the payload is HTML -- but it does mean the
+// browser would parse the payload as a document (a raw text/html body always
+// renders), which is why such a response must never be forwarded unrewritten.
+function declaresHtml(mimeType: string | null): boolean {
+	const normalizedMimeType = normalizeMimeType(mimeType);
+	return normalizedMimeType == 'text/html' || normalizedMimeType == 'application/xhtml+xml';
+}
+
+// Normalizes a charset label to one the TextDecoder constructor accepts,
+// falling back to utf-8 for anything unrecognized (an unknown label would
+// make TextDecoder throw and abort the whole rewrite).
+function normalizeCharset(label: string | null | undefined): string {
+	const candidate = (label == null ? '' : label).trim().toLowerCase();
+	if (candidate == '') {
+		return 'utf-8';
+	}
+	try {
+		new TextDecoder(candidate);
+		return candidate;
+	} catch (e) {
+		return 'utf-8';
+	}
+}
+
+// Derives the character encoding of a response body so it can be decoded
+// before rewriting. Checked in order: the content-type header's charset
+// parameter, then a <meta charset>/http-equiv declaration in the body prefix.
+// Defaults to utf-8. The prefix is scanned as Latin-1 so the ASCII charset
+// name in the meta tag survives even when the body is itself non-UTF-8.
+function detectCharset(bytes: Uint8Array, contentType: string | null): string {
+	if (contentType != null) {
+		const headerMatch = /charset\s*=\s*["']?\s*([^"';\s]+)/i.exec(contentType);
+		if (headerMatch != null) {
+			return normalizeCharset(headerMatch[1]);
+		}
+	}
+	const asciiPrefix = new TextDecoder('latin1').decode(bytes);
+	const metaMatch = /<meta[^>]+charset\s*=\s*["']?\s*([^"';\s>]+)/i.exec(asciiPrefix);
+	if (metaMatch != null) {
+		return normalizeCharset(metaMatch[1]);
+	}
+	return 'utf-8';
+}
+
+// Returns whether the given bytes are a known binary container (PDF, ZIP,
+// gzip, OLE/CFB, or one of the media/image formats detected below).
+function hasBinaryMagic(bytes: Uint8Array): boolean {
+	const ascii = (start: number, text: string): boolean => {
+		if (bytes.length < start + text.length) {
+			return false;
+		}
+		for (let i = 0; i < text.length; i++) {
+			if (bytes[start + i] != text.charCodeAt(i)) {
+				return false;
+			}
+		}
+		return true;
+	};
+	if (ascii(0, '%PDF-') || ascii(0, 'PK\u0003\u0004') || ascii(0, '\u001f\u008b')) {
+		return true;
+	}
+	if (bytes.length >= 4 && bytes[0] == 0xD0 && bytes[1] == 0xCF && bytes[2] == 0x11 && bytes[3] == 0xE0) {
+		return true;
+	}
+	return detectMediaMimeType(bytes) != null || detectImageMimeType(bytes) != null;
+}
+
+// Returns whether the given bytes are binary, i.e. must not be run through the
+// HTML rewriter even when the chain declared text/html for them. A strict
+// UTF-8 decode is deliberately NOT used as the signal: legacy text encodings
+// (GBK, Shift_JIS, Latin-1) fail it while still being a page the browser
+// renders, so only a NUL byte or a known binary signature counts.
+function looksBinary(bytes: Uint8Array): boolean {
+	for (let i = 0; i < bytes.length; i++) {
+		if (bytes[i] == 0) {
+			return true;
+		}
+	}
+	return hasBinaryMagic(bytes);
 }
 
 // Detects common audio/video container formats by magic number. Used both to
@@ -248,8 +341,18 @@ function detectImageMimeType(bytes: Uint8Array): string | null {
 			&& bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50) {
 		return 'image/webp';
 	}
-	if (bytes.length >= 2 && bytes[0] == 0x42 && bytes[1] == 0x4D) {
-		return 'image/bmp';
+	// BMP: the "BM" magic at offset 0 is too weak on its own -- any text
+	// starting with those two letters ("BMW 3 series", "BMI", ...) would be
+	// misdetected as an image and forced to download. Require the rest of the
+	// 14-byte BMP file header to be plausible: the reserved field (bytes 6-7)
+	// must be zero, and the pixel-data offset (bytes 10-13, little-endian)
+	// must point inside the sniffed prefix.
+	if (bytes.length >= 14 && bytes[0] == 0x42 && bytes[1] == 0x4D
+			&& bytes[6] == 0 && bytes[7] == 0) {
+		const dataOffset = bytes[10] | (bytes[11] << 8) | (bytes[12] << 16) | (bytes[13] << 24);
+		if (dataOffset >= 14 && dataOffset <= bytes.length) {
+			return 'image/bmp';
+		}
 	}
 	return null;
 }
@@ -307,7 +410,10 @@ function makeErrorPage(errorMessage: string): string {
 		+ 'removed from the built-in chain list. You can add it back as a custom chain '
 		+ 'in the extension options, or check the configured RPC providers.</p>'
 		+ '<p class="actions"><a href="/options">Open extension options</a>'
-		+ '<a href="javascript:location.reload()">Retry</a></p>'
+		// An empty href resolves to the current document URL, so clicking it
+		// re-navigates (reloads) without inline script, which the page CSP may
+		// refuse to run.
+		+ '<a href="">Retry</a></p>'
 		+ '</body></html>';
 }
 
@@ -329,13 +435,18 @@ function parseRangeStart(rangeHeader: string | null): number {
 // Builds the HTTP Response for a successful web3 fetch result.
 // forceMime may be used to override the mime-type returned in the response.
 // If processors are given, they will be run over the response body.
-async function serveWeb3Result(result: web3FetchResult, forceMime: string, processors: bodyProcessor[]): Promise<Response> {
+// forceFullBody turns a partial (Range) upstream result into a plain 200 full
+// body: used when the body is replaced or rewritten, so the upstream
+// content-range no longer describes what is being served.
+async function serveWeb3Result(result: web3FetchResult, forceMime: string, processors: bodyProcessor[], forceFullBody = false, inputCharset = 'utf-8'): Promise<Response> {
 	let body: httpBody = result.output;
 	// Whether the body differs from what the chain returned. Rewritten bodies
 	// must not keep the upstream content-length (and must not be cached).
 	let bodyRewritten = false;
 	if (processors != null) {
-		let stringBody = await readAllStream(body);
+		// Reading is capped: an oversized body throws (and becomes the error
+		// page) rather than being buffered into the worker's memory.
+		let stringBody = await readStreamTextLimited(body, htmlMaxRewriteBytes, inputCharset);
 		for (let processor of processors) {
 			stringBody = processor(stringBody);
 		}
@@ -361,6 +472,20 @@ async function serveWeb3Result(result: web3FetchResult, forceMime: string, proce
 		// a rewritten page may change on chain at any time.
 		delete headers['content-length'];
 		headers['cache-control'] = htmlCacheControl;
+	}
+	if (forceFullBody) {
+		// The body served here is not the requested byte range (it was
+		// rewritten, or the upstream served the whole file because the range
+		// was out of range): a 206 Partial Content must be downgraded to 200,
+		// and the upstream content-range dropped, because those describe bytes
+		// that are not in the body. Other statuses (4xx/5xx error pages that
+		// happen to be HTML) are kept: downgrading them to 200 would report a
+		// failed request as success to the browser.
+		if (httpCode == 206) {
+			httpCode = 200;
+		}
+		delete headers['content-range'];
+		delete headers['accept-ranges'];
 	}
 	if (forceMime !== null && forceMime !== '') {
 		headers['content-type'] = forceMime;
@@ -405,8 +530,10 @@ async function makeWeb3Response(web3Promise: Promise<web3FetchResult>, forceMime
 // redirected back to the player page again.
 async function serveWeb3Request(w3url: web3Url, request?: Request, mediaRawRequested: boolean = false): Promise<Response> {
 	// Media element subrequests (the player page's <video>/<audio> re-fetch,
-	// or a web3 page embedding media) must receive the raw stream. ANY other
-	// request that sniffs as media gets the player page.
+	// or a web3 page embedding media) must receive the raw stream. Any other
+	// request that sniffs as media gets the player page -- but only when it is
+	// a top-level navigation: an in-page fetch/XHR asking for a media file
+	// needs the bytes it asked for, not an HTML document.
 	// sec-fetch-dest is NOT visible inside the service worker (it reads as
 	// null here), so media element requests are recognized through the
 	// player-page marker and the media Accept header instead.
@@ -415,6 +542,7 @@ async function serveWeb3Request(w3url: web3Url, request?: Request, mediaRawReque
 	const isMediaElementRequest = mediaRawRequested
 		|| requestDest == 'video' || requestDest == 'audio'
 		|| acceptHeader.startsWith('video/') || acceptHeader.startsWith('audio/');
+	const isTopLevelNavigation = request == null || request.mode == 'navigate';
 	// Hard refresh (repeated navigation with cache:"reload") skips the
 	// persistent chunk cache read so freshly overwritten files are served;
 	// fetched chunks still refresh the cache.
@@ -422,13 +550,14 @@ async function serveWeb3Request(w3url: web3Url, request?: Request, mediaRawReque
 	try {
 		bypassChunkCache = request != null && request.cache == 'reload';
 	} catch (e) {/** cache mode unavailable: use the cache */}
-	// A media element's Range request ("bytes=0-" probe, or a non-zero start
-	// after the user drags the playhead) is handed to the fetch: the chunked
-	// reader answers any in-range start with a sized 206 and falls back to
-	// the plain full stream for out-of-range starts. No seek fetching ever
-	// happens.
-	const rangeHeader = isMediaElementRequest ? (request != null ? request.headers.get('range') : null) : null;
-	const byteStart = isMediaElementRequest ? parseRangeStart(rangeHeader) : -1;
+	// A Range request ("bytes=0-" probe, or a non-zero start after the user
+	// drags the playhead) is handed to the fetch: the chunked reader answers
+	// any in-range start with a sized 206 and falls back to the plain full
+	// stream for out-of-range starts. No seek fetching ever happens.
+	// Range is honoured for every request, not just media element requests: a
+	// resumable download or a range-aware player may not look like one.
+	const rangeHeader = request != null ? request.headers.get('range') : null;
+	const byteStart = parseRangeStart(rangeHeader);
 	let result: web3FetchResult;
 	try {
 		result = await client.fetchUrl(w3url, bypassChunkCache, byteStart >= 0 ? byteStart : null);
@@ -490,29 +619,66 @@ async function serveWeb3Request(w3url: web3Url, request?: Request, mediaRawReque
 		return serveWeb3Error(e);
 	}
 	result.output = streamForks[1];
-	const sniffed = new TextDecoder().decode(sniffedBytes);
+	// Decode the body with the encoding the chain declared (or a <meta charset>
+	// in the document) instead of assuming UTF-8: GBK/Shift_JIS/etc. pages
+	// would otherwise turn into U+FFFD and be served garbled. The rewritten
+	// body is re-encoded to UTF-8 by serveWeb3Result, so the served
+	// content-type keeps charset=utf-8.
+	const detectedCharset = detectCharset(sniffedBytes, mimeType);
+	const sniffed = new TextDecoder(detectedCharset).decode(sniffedBytes);
 	if (developmentMode()) {
 		console.log('web3 request', w3url.toString(), 'dest:', requestDest, 'on-chain mime:', mimeType, 'sniffed mime:', detectMediaMimeType(sniffedBytes));
 	}
-	// Any non-media-element request whose bytes carry an audio/video
-	// signature: answer with a minimal player page (text/html always
-	// renders). The on-chain mime type is untrustworthy (files are served as
-	// "application/mp4", "application/octet-stream", or nothing at all), so
-	// a real media signature in the bytes is the only reliable signal.
-	if (!isMediaElementRequest) {
+	// A top-level navigation whose bytes carry an audio/video signature:
+	// answer with a minimal player page (text/html always renders). The
+	// on-chain mime type is untrustworthy (files are served as
+	// "application/mp4", "application/octet-stream", or nothing at all), so a
+	// real media signature in the bytes is the only reliable signal.
+	// In-page consumers (fetch/XHR of a media file, a range-aware player that
+	// is not recognized as a media element) get the plain bytes below: handing
+	// them an HTML document instead would break them.
+	if (isTopLevelNavigation && !isMediaElementRequest) {
 		const mediaMime = detectMediaMimeType(sniffedBytes);
 		if (mediaMime != null) {
 			result.output.cancel().catch(() => {});
-			const mediaUrl = request.url + (request.url.includes('?') ? '&' : '?') + mediaRawMarker;
+			const requestedUrl = request != null ? request.url : chromeExtensionPrefix + w3url.toString();
+			const mediaUrl = requestedUrl + (requestedUrl.includes('?') ? '&' : '?') + mediaRawMarker;
 			return makeResponse(makeMediaPlayerPage(mediaMime, w3url.path, mediaUrl), 200, {
 				'content-type': 'text/html; charset=utf-8',
 				'cache-control': htmlCacheControl,
 			});
 		}
 	}
-	if (mimeType == 'text/html' || mimeType == 'application/xhtml+xml' || looksLikeHTML(sniffed)) {
+	// Everything the browser would parse as a document -- declared as HTML, or
+	// sniffed as HTML -- is rewritten: it is the only way the <base> tag and
+	// the init script get injected. A raw HTML body would otherwise run
+	// chain-controlled scripts on the extension origin, where they can read and
+	// rewrite the stored RPC configuration.
+	const sniffedAsHtml = looksLikeHTML(sniffed);
+	if (sniffedAsHtml || declaresHtml(mimeType)) {
+		// Declared as HTML but the bytes are binary (a PDF or a ZIP in a chunked
+		// directory reports text/html by default): serve the bytes as a
+		// download. Rewriting them would corrupt the file; serving them as a
+		// document would hand the page an unhardened extension-origin realm.
+		// A payload that already sniffs as an HTML document is never
+		// downgraded, whatever its encoding.
+		if (!sniffedAsHtml && declaresHtml(mimeType) && looksBinary(sniffedBytes)) {
+			let downloadResponse = await serveWeb3Result(result, 'application/octet-stream', null);
+			downloadResponse.headers.set('content-disposition', 'attachment');
+			// Keep the browser from sniffing the bytes back into a document.
+			downloadResponse.headers.set('x-content-type-options', 'nosniff');
+			return downloadResponse;
+		}
 		let processor = new htmlProcessor(w3url);
-		return serveWeb3Result(result, 'text/html; charset=utf-8', [processor.processHtml]);
+		try {
+			// forceFullBody: the rewritten document is not the requested byte
+			// range, so a 206 (Range request) is turned back into a 200.
+			return await serveWeb3Result(result, 'text/html; charset=utf-8', [processor.processHtml], true, detectedCharset);
+		} catch (e) {
+			// Includes the oversized-body limit: the page is reported as an error
+			// instead of being served without the injected init script.
+			return serveWeb3Error(e);
+		}
 	}
 	if (mimeType === null && looksLikeCSS(sniffed)) {
 		mimeType = 'text/css';
@@ -552,6 +718,27 @@ function addVaryOrigin(headers: Headers) {
 	if (!hasOrigin) {
 		headers.set('vary', vary + ', origin');
 	}
+}
+
+// Grants CORS read access to a web3 page subresource response when the browser
+// asked in "cors" mode. The page runs on the extension origin while its
+// subresource URLs are the https gateway hosts (or web3scripturl:// after the
+// rewrite), so an inline module's relative import is a cross-origin module
+// fetch and is blocked without a grant. The grant value is the requesting
+// extension origin, falling back to "*" when the request carries no origin.
+function addWeb3CorsHeaders(response: Response, request: Request | undefined): Response {
+	let isCorsRequest = false;
+	try {
+		isCorsRequest = request != null && request.mode == 'cors';
+	} catch (e) {/** mode unavailable: no grant */}
+	if (!isCorsRequest) {
+		return response;
+	}
+	const origin = request.headers.get('origin');
+	const allowOrigin = origin != null && origin.trim() != '' ? origin : '*';
+	response.headers.set('access-control-allow-origin', allowOrigin);
+	addVaryOrigin(response.headers);
+	return response;
 }
 
 // Serves an extension request for the https:// or http:// URL scheme.
@@ -841,7 +1028,7 @@ async function handleRequest(request: Request): Promise<Response> {
 			}
 			return makeResponse('invalid request', 400, {});
 		}
-		return serveWeb3Request(w3url, request, mediaRawRequested);
+		return addWeb3CorsHeaders(await serveWeb3Request(w3url, request, mediaRawRequested), request);
 	}
 }
 
@@ -869,11 +1056,63 @@ chrome.omnibox.onInputEntered.addListener((text, disposition) => {
 	}
 });
 
-// Set declarativeNetRequest redirect rules for the extension.
-chrome.declarativeNetRequest.updateDynamicRules({
-	removeRuleIds: getAllPastDeclarativeNetRequestRuleIds(),
-	addRules: getDeclarativeNetRequestRules(),
-}).catch((error) => {
+// Signature of the parts of a rule this extension actually varies. A full
+// object comparison would never match: getDynamicRules() reads back rules with
+// their defaults filled in (resource types, action type, ...).
+function declarativeNetRequestRuleSignature(rule: chrome.declarativeNetRequest.Rule): string {
+	const redirect = rule.action ? rule.action.redirect : null;
+	return [
+		rule.id,
+		rule.priority,
+		rule.condition ? rule.condition.regexFilter : '',
+		redirect ? redirect.regexSubstitution : '',
+	].join('|');
+}
+
+// Registers the declarativeNetRequest rules of this version. This runs on
+// every service worker wake-up, so the dynamic rule set is compared with the
+// wanted one first and only missing, stale or changed rules are touched:
+// replacing every rule each time churns the network stack for nothing.
+async function registerDeclarativeNetRequestRules(): Promise<void> {
+	const wantedRules = getDeclarativeNetRequestRules();
+	const existingRules = await chrome.declarativeNetRequest.getDynamicRules();
+	const wantedIds = new Set<number>(wantedRules.map((rule) => rule.id));
+	const existingSignatures = new Map<number, string>();
+	for (let rule of existingRules) {
+		existingSignatures.set(rule.id, declarativeNetRequestRuleSignature(rule));
+	}
+	const rulesToAdd = wantedRules.filter((rule) => existingSignatures.get(rule.id) !== declarativeNetRequestRuleSignature(rule));
+	// Every id ever registered that this version no longer wants, plus rules of
+	// unknown origin (a leftover dynamic rule keeps rewriting gateway URLs).
+	// Ids that are not registered at all are skipped: the historical list holds
+	// every id the extension ever used, and asking to remove absent ids would
+	// make this run touch the network stack on every worker wake-up.
+	const removeRuleIds = getAllPastDeclarativeNetRequestRuleIds()
+		.filter((ruleId) => !wantedIds.has(ruleId) && existingSignatures.has(ruleId));
+	// A changed rule keeps its id, so it must be removed in the same call:
+	// updateDynamicRules rejects an addRules entry whose id is still in the rule
+	// set ("duplicate rule ID") and is atomic, i.e. it would then change
+	// nothing at all -- the stale regexes would stay active forever.
+	for (let rule of rulesToAdd) {
+		if (!removeRuleIds.includes(rule.id)) {
+			removeRuleIds.push(rule.id);
+		}
+	}
+	for (let rule of existingRules) {
+		if (!wantedIds.has(rule.id) && !removeRuleIds.includes(rule.id)) {
+			removeRuleIds.push(rule.id);
+		}
+	}
+	if (removeRuleIds.length == 0 && rulesToAdd.length == 0) {
+		return;
+	}
+	await chrome.declarativeNetRequest.updateDynamicRules({
+		removeRuleIds: removeRuleIds,
+		addRules: rulesToAdd,
+	});
+}
+
+registerDeclarativeNetRequestRules().catch((error) => {
 	console.error('Failed to register declarativeNetRequest rules:', error);
 });
 
@@ -891,7 +1130,21 @@ chrome.webNavigation.onBeforeNavigate.addListener(async (details) => {
 	if (extensionUrl === null) {
 		return;
 	}
-	chrome.tabs.update(details.tabId, {'url': extensionUrl});
+	chrome.tabs.update(details.tabId, {'url': extensionUrl}).catch((e) => {
+		// The tab can be gone by the time the redirect is issued (closed while
+		// the navigation was pending). That is the only expected failure, and
+		// catching it keeps the listener from an unhandled rejection.
+		const message = e instanceof Error ? e.message : String(e);
+		if (message.includes('No tab with id')) {
+			if (developmentMode()) {
+				console.log('Failed to redirect tab', details.tabId, ':', message);
+			}
+			return;
+		}
+		// Anything else (invalid URL, navigation refused) leaves the user on the
+		// gateway URL with a DNS error, so it must always be reported.
+		console.error('Failed to redirect tab', details.tabId, ':', e);
+	});
 }, {
 	url: [
 		{'hostSuffix': '.web3'},

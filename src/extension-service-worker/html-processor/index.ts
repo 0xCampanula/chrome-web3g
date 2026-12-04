@@ -15,8 +15,12 @@ const headTagRegex = /<head(?:\s[^>]*)?>/i;
 const doctypePrefixRegex = /^\s*(?:<!--[\s\S]*?-->\s*)*<!doctype[^>]*>/i;
 const baseTagRegexGlobal = /<base(?:\s[^>]*)?>/gi;
 const linkTagRegexGlobal = /<link(|\s[^>]*)>/gi;
-const scriptTagRegexGlobal = /<script((?:\s[^>]*)?)>((?:(?!<\/script).)*?)<\/script\s*>/sgi;
-const attributeTokenRegexGlobal = /([-_\w\.]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>=]+)))?/g;
+const scriptStartTagRegexGlobal = /<script((?:\s[^>]*)?)>/gi;
+const scriptEndTagRegexGlobal = /<\/script\s*>/gi;
+// Attribute names may carry a framework prefix (":src" for v-bind:src,
+// "@click", "v-bind:src"): matching only word characters would split them
+// into a bare "src"/"click" that the rewriters mistake for the real attribute.
+const attributeTokenRegexGlobal = /([-_@:.\w]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>=]+)))?/g;
 const cssCommentsRegexGlobal = /\/\*.*?\*\//sgi;
 const cssRuleRegex = /^[-_\.#"'\[\]\w]+\s*(?:,\s*[-_\.#"'\[\]\w]+\s*)*\{/i;
 const cssAtRuleRegex = /^@(?:-|font|charset|keyframes|media)\b/i;
@@ -45,6 +49,133 @@ function renderAttribute(name: string, value: string | null): string {
 	return name + '="' + he.encode(value) + '"';
 }
 
+// Returns whether the byte at `position` lies inside a quoted attribute value.
+// Quote-aware: '<' and '>' only count as tag boundaries when not inside a
+// quote, so a "<script>" that is itself text inside e.g. srcdoc="..." is
+// recognized as an attribute value rather than a real tag to rewrite.
+function isInsideAttributeValue(code: string, position: number): boolean {
+	let i = position - 1;
+	let quote: string | null = null;
+	while (i >= 0) {
+		const c = code[i];
+		if (quote !== null) {
+			if (c === quote) {
+				quote = null;
+			}
+		} else if (c === '"' || c === "'") {
+			quote = c;
+		} else if (c === '>' || c === '<') {
+			// Reached a tag boundary outside any quote: not in an attribute.
+			return false;
+		}
+		i--;
+	}
+	return quote !== null;
+}
+
+// Rewrites every <script ...>body</script> element using the given replacer,
+// which receives the whole element, its attribute string and its body.
+// The scan uses two simple regexes instead of a single tempered-dot pattern: a
+// page with many unclosed <script> tags (broken or deliberately hostile
+// markup) made that pattern retry the body match at every position, which is
+// quadratic in the page size and stalls the worker. Both searches only move
+// forward, so one pass stays linear.
+function replaceScriptTags(code: string, replacer: (tag: string, attributes: string, body: string) => string): string {
+	let output = '';
+	let position = 0;
+	while (true) {
+		scriptStartTagRegexGlobal.lastIndex = position;
+		const startMatch = scriptStartTagRegexGlobal.exec(code);
+		if (startMatch === null) {
+			break;
+		}
+		// A <script> can appear as text inside a quoted attribute value (most
+		// often an iframe srcdoc). Rewriting it would corrupt the attribute,
+		// so skip such matches and keep scanning forward.
+		if (isInsideAttributeValue(code, startMatch.index)) {
+			position = scriptStartTagRegexGlobal.lastIndex;
+			continue;
+		}
+		const bodyStart = scriptStartTagRegexGlobal.lastIndex;
+		scriptEndTagRegexGlobal.lastIndex = bodyStart;
+		const endMatch = scriptEndTagRegexGlobal.exec(code);
+		if (endMatch === null) {
+			// An unclosed <script> swallows the rest of the document: stop here
+			// instead of rescanning the remainder from every later position.
+			break;
+		}
+		output += code.substring(position, startMatch.index);
+		output += replacer(
+			code.substring(startMatch.index, scriptEndTagRegexGlobal.lastIndex),
+			startMatch[1],
+			code.substring(bodyStart, endMatch.index));
+		position = scriptEndTagRegexGlobal.lastIndex;
+	}
+	return output + code.substring(position);
+}
+
+// Returns whether a <script type="..."> value denotes JavaScript that this
+// processor can safely move behind web3scripturl://. Everything else
+// (application/ld+json, text/template, importmap, ...) is a data block that
+// must stay inline: moving it to an external src would make the browser drop
+// it entirely.
+function isJavaScriptType(type: string): boolean {
+	const normalized = type.trim().toLowerCase().split(';')[0].trim();
+	if (normalized == '') {
+		return true;
+	}
+	return /^(?:text|application)\/(?:x-)?(?:java|ecma)script$/.test(normalized);
+}
+
+// Returns whether a script type denotes an ES module, normalized like
+// isJavaScriptType.
+function isModuleType(type: string): boolean {
+	return type.trim().toLowerCase().split(';')[0].trim() == 'module';
+}
+
+// Returns whether the given position of the string is inside an unterminated
+// comment: the last "<!--" before it has no "-->" after it.
+function isInsideOpenComment(code: string, position: number): boolean {
+	const commentStart = code.lastIndexOf('<!--', position);
+	if (commentStart == -1) {
+		return false;
+	}
+	return code.lastIndexOf('-->', position) < commentStart;
+}
+
+// Returns the length of a leading XML declaration (0 when there is none): a
+// supplied doctype has to be placed behind it, never in front of it.
+function xmlPrefixLength(code: string): number {
+	const prefixMatch = /^(?:\s*<\?xml[\s\S]*?\?>)/i.exec(code);
+	return prefixMatch == null ? 0 : prefixMatch[0].length;
+}
+
+// Returns the index of a doctype that is not at the very start of the document
+// but is still a real doctype: it must follow a legal XML/BOM prefix, and it
+// must not sit inside an unterminated comment. Anywhere else a "<!doctype" hit
+// is markup text, and inserting the injected tags there would comment them out
+// (no <base>, no init script).
+function leadingDoctypeIndex(code: string): number {
+	const lowerCode = code.toLowerCase();
+	let searchFrom = xmlPrefixLength(lowerCode);
+	if (searchFrom == 0) {
+		return -1;
+	}
+	while (true) {
+		const doctypeIndex = lowerCode.indexOf('<!doctype', searchFrom);
+		if (doctypeIndex == -1) {
+			return -1;
+		}
+		if (!isInsideOpenComment(lowerCode, doctypeIndex)) {
+			return doctypeIndex;
+		}
+		// A "<!doctype" inside an unterminated comment is not a doctype: skip
+		// it and keep looking, a real one may follow the comment.
+		searchFrom = doctypeIndex + 1;
+	}
+}
+
+
 export class htmlProcessor {
 	readonly url: web3Url;
 	foundFavicon: boolean;
@@ -57,10 +188,28 @@ export class htmlProcessor {
 	// Processes a <script> tag match result.
 	// Used during HTML processing.
 	protected processHTMLScriptTag = (match: string, scriptAttributes: string, body: string): string => {
+		const attributes = parseAttributes(scriptAttributes);
+		const typeAttribute = attributes.find(([name]) => name.toLowerCase() == 'type');
+		const typeValue = typeAttribute !== undefined && typeAttribute[1] !== null ? typeAttribute[1] : '';
+		const isModule = isModuleType(typeValue);
+		const hasSrcValue = attributes.some(([name, value]) => name.toLowerCase() == 'src' && value !== null && value != '');
+		// Data blocks (<script type="application/ld+json">, text/template,
+		// importmap, ...) are not JavaScript: keep that tag byte-for-byte.
+		// A module is checked before this: "module" is not a JavaScript mime
+		// type, but it is executable JavaScript.
+		if (!isModule && isJavaScriptType(typeValue) == false) {
+			return match;
+		}
+		// An inline module is moved behind web3scriptinline:// like a classic
+		// inline script, but its type="module" attribute is preserved (rendered
+		// in the loop below), so the browser still executes it as a module.
+		// The extension CSP (script-src 'self') blocks every inline script, so
+		// leaving it inline would silently drop it. A module with a real src is
+		// rewritten like any other script, loading through web3scripturl://.
 		let result = ['<script'];
 		let scriptSrc: string | null = null;
-		for (const [name, value] of parseAttributes(scriptAttributes)) {
-			if (name == 'src') {
+		for (const [name, value] of attributes) {
+			if (name.toLowerCase() == 'src') {
 				// A naked or empty src is treated as an inline script.
 				scriptSrc = value === null ? '' : value;
 				continue;
@@ -68,7 +217,17 @@ export class htmlProcessor {
 			result.push(renderAttribute(name, value));
 		}
 		if (scriptSrc !== null && scriptSrc != '') {
-			result.push('src="' + chromeExtensionPrefix + web3ScriptUrlScheme + Base64.encode(this.url.maybeHttp(scriptSrc)) + '"');
+			let scriptUrl: string;
+			try {
+				scriptUrl = this.url.maybeHttp(scriptSrc);
+			} catch (e) {
+				// An unresolvable src (blob:, mailto:, chrome-extension:, ...) keeps
+				// the tag as written: failing here would abort the whole rewrite
+				// pass and either serve the page unrewritten or replace it with an
+				// error page.
+				return match;
+			}
+			result.push('src="' + chromeExtensionPrefix + web3ScriptUrlScheme + Base64.encode(scriptUrl) + '"');
 		} else {
 			result.push('src="' + chromeExtensionPrefix + web3ScriptInlineScheme + Base64.encode(body.trim()) + '"');
 		}
@@ -84,41 +243,59 @@ export class htmlProcessor {
 		let linkAs = '';
 		let linkHref: string | null = null;
 		for (const [name, value] of parseAttributes(linkAttributes)) {
-			if (name == 'rel') {
+			if (name.toLowerCase() == 'rel') {
 				linkRel = value === null ? '' : value;
 				continue;
 			}
-			if (name == 'as') {
+			if (name.toLowerCase() == 'as') {
 				linkAs = value === null ? '' : value;
 				continue;
 			}
-			if (name == 'href') {
+			if (name.toLowerCase() == 'href') {
 				linkHref = value === null ? '' : value;
 				continue;
 			}
 			result.push(renderAttribute(name, value));
 		}
-		if (linkRel == 'prefetch' && linkAs == 'script') {
+		// rel is a space-separated, case-insensitive token list: rel="STYLESHEET"
+		// and rel="alternate stylesheet" are stylesheets too.
+		const relTokens = (linkRel === null ? '' : linkRel).toLowerCase().split(/\s+/);
+		const isStylesheet = relTokens.includes('stylesheet');
+		const isIcon = relTokens.includes('icon');
+		// An unresolvable href (blob:, mailto:, chrome-extension:, ...) keeps the
+		// tag as written instead of aborting the whole page rewrite.
+		let linkUrl: string;
+		try {
+			linkUrl = this.url.maybeHttp(linkHref === null ? '' : linkHref);
+		} catch (e) {
+			return match;
+		}
+		if (relTokens.includes('prefetch') && linkAs == 'script') {
 			result.push('rel="prefetch"');
 			result.push('as="script"');
-			result.push('href="' + chromeExtensionPrefix + web3ScriptUrlScheme + Base64.encode(this.url.maybeHttp(linkHref === null ? '' : linkHref)) + '"');
+			result.push('href="' + chromeExtensionPrefix + web3ScriptUrlScheme + Base64.encode(linkUrl) + '"');
 			result.push('/>');
 			return result.join(' ');
 		}
-		if (linkRel != 'stylesheet' && linkRel != 'icon') {
-			return '';
+		if (!isStylesheet && !isIcon) {
+			// Unrecognized rel values (preload, manifest, canonical, ...) keep their
+			// tag: dropping them would silently change the page.
+			return match;
 		}
-		if (linkRel == 'icon') {
+		if (isIcon) {
 			this.foundFavicon = true;
 		}
-		result.push('rel="' + linkRel + '"');
+		result.push(renderAttribute('rel', linkRel));
 		if (linkAs != '') {
 			result.push('as="' + he.encode(linkAs) + '"');
 		}
-		let linkUrl = this.url.maybeHttp(linkHref === null ? '' : linkHref);
 		if (linkUrl.startsWith(web3UrlScheme)) {
-			if (linkRel == 'stylesheet') {
-				linkUrl = chromeExtensionPrefix + web3StylesheetScheme + (new web3Url(linkUrl)).toString().substr(web3UrlScheme.length);
+			if (isStylesheet) {
+				try {
+					linkUrl = chromeExtensionPrefix + web3StylesheetScheme + (new web3Url(linkUrl)).toString().substr(web3UrlScheme.length);
+				} catch (e) {
+					return match;
+				}
 			} else {
 				linkUrl = chromeExtensionPrefix + linkUrl
 			}
@@ -147,7 +324,7 @@ export class htmlProcessor {
 	processHtml = (code: string): string => {
 		code = code.replaceAll(baseTagRegexGlobal, '');
 		code = code.replaceAll(linkTagRegexGlobal, this.processHTMLLinkTag);
-		code = code.replaceAll(scriptTagRegexGlobal, this.processHTMLScriptTag);
+		code = replaceScriptTags(code, this.processHTMLScriptTag);
 		const headMatch = code.match(headTagRegex);
 		const htmlMatch = code.match(htmlTagRegex);
 		// Scripts placed before the <head> open tag are the only on-chain code
@@ -157,7 +334,7 @@ export class htmlProcessor {
 		let preambleScripts: string[] = [];
 		if (headMatch && headMatch.index > 0) {
 			const preamble = code.substring(0, headMatch.index);
-			code = preamble.replace(scriptTagRegexGlobal, (scriptTag: string): string => {
+			code = replaceScriptTags(preamble, (scriptTag: string): string => {
 				preambleScripts.push(scriptTag);
 				return '';
 			}) + code.substring(headMatch.index);
@@ -178,10 +355,35 @@ export class htmlProcessor {
 			+ this.baseTag() + this.initJavaScriptTag() + this.faviconTag()
 			+ preambleScripts.join('');
 		// The injected tags go in front of every on-chain tag; only the doctype
-		// stays ahead of them, so the document keeps standards mode.
+		// stays ahead of them, so the document keeps standards mode. A doctype
+		// that is not at the start of the document (preceded by <?xml ...?>, for
+		// example) still has to stay ahead of the injected tags: inserting at 0
+		// there would move the doctype behind a start tag and drop the document
+		// into quirks mode.
+		// The late-doctype fallback is restricted to a legal XML/BOM prefix and
+		// to a doctype outside comments: a "<!doctype" found in page text or
+		// inside an unterminated comment would put the injected tags inside that
+		// comment, leaving the page with no <base> and no init script. When
+		// there is no usable doctype, one is supplied instead.
+		let insertIndex = 0;
+		let injectedPrefix = '';
 		const doctypeMatch = code.match(doctypePrefixRegex);
-		const insertIndex = doctypeMatch ? doctypeMatch[0].length : 0;
-		return code.substring(0, insertIndex) + injectedTags + code.substring(insertIndex);
+		if (doctypeMatch) {
+			insertIndex = doctypeMatch[0].length;
+		} else {
+			const doctypeIndex = leadingDoctypeIndex(code);
+			const doctypeEndIndex = doctypeIndex === -1 ? -1 : code.indexOf('>', doctypeIndex);
+			if (doctypeEndIndex !== -1) {
+				insertIndex = doctypeEndIndex + 1;
+			} else {
+				// No usable doctype: supply one. Behind an XML declaration it has
+				// to stay after it (a doctype in front of <?xml ...?> is invalid),
+				// so the insertion point moves behind the prefix instead of 0.
+				insertIndex = xmlPrefixLength(code);
+				injectedPrefix = '<!doctype html>';
+			}
+		}
+		return code.substring(0, insertIndex) + injectedPrefix + injectedTags + code.substring(insertIndex);
 	}
 }
 

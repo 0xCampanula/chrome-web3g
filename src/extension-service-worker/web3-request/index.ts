@@ -24,6 +24,70 @@ interface chainListEntry {
 	contracts: any;
 }
 
+// Upper bound of retained Client instances. Each entry pins one endpoint of
+// one chain list; a handful is plenty for normal browsing and the bound keeps
+// a long-lived service worker from growing without limit.
+const clientCacheMaxEntries = 16;
+
+// Cached Client instances, keyed by "<chain list fingerprint>:<chain id>:<endpoint
+// index>". The library keeps its per-contract resolveMode results and its
+// chain clients (and their transports) inside the Client, so a new Client per
+// request throws all of that away and costs an extra eth_call per subresource
+// of the same page. Sharing the instance across requests reuses those caches;
+// the fingerprint in the key drops them as soon as the user changes the
+// configuration on the options page.
+const clientCache = new Map<string, Client>();
+
+// Short hash of the configured chain list. Only the chain ids and their
+// endpoint lists matter: those are what Client instances are built from.
+function chainListFingerprint(chainList: chainListEntry[]): string {
+	let serialized = '';
+	for (let chain of chainList) {
+		serialized += chain.id + ':' + chain.rpcUrls.join(',') + ';';
+	}
+	// FNV-1a, 32 bit: cheap and good enough for a cache key.
+	let hash = 0x811c9dc5;
+	for (let i = 0; i < serialized.length; i++) {
+		hash ^= serialized.charCodeAt(i);
+		hash = Math.imul(hash, 0x01000193) >>> 0;
+	}
+	return hash.toString(16);
+}
+
+// Returns the Client for one chain list with one endpoint of the requested
+// chain pinned, creating and caching it on first use.
+function getPinnedClient(chainList: chainListEntry[], chainId: number, endpointIndex: number): Client {
+	// The chain id is part of the key: the pinned list is built for one chain,
+	// so a Client cached for another chain must not be reused.
+	const cacheKey = chainListFingerprint(chainList) + ':' + chainId + ':' + endpointIndex;
+	const cached = clientCache.get(cacheKey);
+	if (cached !== undefined) {
+		// Refresh the insertion order so the least recently used entry is the
+		// one evicted below.
+		clientCache.delete(cacheKey);
+		clientCache.set(cacheKey, cached);
+		return cached;
+	}
+	// Only the requested chain needs pinning; the rest are passed through.
+	const pinnedChainList = chainList.map((chain) => {
+		if (chain.id !== chainId || chain.rpcUrls.length === 0) {
+			return chain;
+		}
+		return {...chain, 'rpcUrls': [chain.rpcUrls[endpointIndex % chain.rpcUrls.length]]};
+	});
+	const client = new Client(pinnedChainList, {
+		'multipleRpcMode': 'fallback',
+	});
+	if (clientCache.size >= clientCacheMaxEntries) {
+		const oldestKey = clientCache.keys().next().value;
+		if (oldestKey !== undefined) {
+			clientCache.delete(oldestKey);
+		}
+	}
+	clientCache.set(cacheKey, client);
+	return client;
+}
+
 export class web3Client {
 	config: Config;
 	constructor() {
@@ -33,16 +97,7 @@ export class web3Client {
 	// Fetches the URL with every chain pinned to a single RPC endpoint (by
 	// index), so that one attempt is served exclusively by one provider.
 	protected fetchWithPinnedEndpoint = async (url: web3Url, chainList: chainListEntry[], endpointIndex: number, bypassChunkCache = false, byteStart: number | null = null): Promise<web3FetchResult> => {
-		// Only the requested chain needs pinning; the rest are passed through.
-		const pinnedChainList = chainList.map((chain) => {
-			if (chain.id !== url.chainId || chain.rpcUrls.length === 0) {
-				return chain;
-			}
-			return {...chain, 'rpcUrls': [chain.rpcUrls[endpointIndex % chain.rpcUrls.length]]};
-		});
-		const client = new Client(pinnedChainList, {
-			'multipleRpcMode': 'fallback',
-		});
+		const client = getPinnedClient(chainList, url.chainId, endpointIndex);
 		// bypassChunkCache/byteStart are consumed by the library's fetchUrl
 		// (JSDoc-typed JS API); the assertion sidesteps its inferred options
 		// shape.

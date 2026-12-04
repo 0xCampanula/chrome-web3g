@@ -38,7 +38,7 @@ export function getDeclarativeNetRequestRules(): chrome.declarativeNetRequest.Ru
 				},
 			},
 			'condition': {
-				'regexFilter': '^https?://([^/]+?)\\.(\\d+)\\.web3(|/.*)$',
+				'regexFilter': '^https?://([^/]+?)\\.(\\d+)\\.web3(?::\\d+)?(|[/?#].*)$',
 				'resourceTypes': allDeclarativeNetRequestRuleResourceTypes,
 			},
 		},
@@ -53,7 +53,7 @@ export function getDeclarativeNetRequestRules(): chrome.declarativeNetRequest.Ru
 				},
 			},
 			'condition': {
-				'regexFilter': '^https?://([^/]+?)\\.web3(|/.*)$',
+				'regexFilter': '^https?://([^/]+?)\\.web3(?::\\d+)?(|[/?#].*)$',
 				'resourceTypes': allDeclarativeNetRequestRuleResourceTypes,
 			},
 		},
@@ -68,7 +68,7 @@ export function getDeclarativeNetRequestRules(): chrome.declarativeNetRequest.Ru
 				},
 			},
 			'condition': {
-				'regexFilter': '^https?://([^/]+)\\.w3eth.io(|/.*)$',
+				'regexFilter': '^https?://([^/]+)\\.w3eth\\.io(?::\\d+)?(|[/?#].*)$',
 				'resourceTypes': allDeclarativeNetRequestRuleResourceTypes,
 			},
 		},
@@ -85,7 +85,7 @@ export function getDeclarativeNetRequestRules(): chrome.declarativeNetRequest.Ru
 			},
 		},
 		'condition': {
-			'regexFilter': '^https?://([^/]+)\\.(\\d+)\\.w3link\\.io(|/.*)$',
+			'regexFilter': '^https?://([^/]+)\\.(\\d+)\\.w3link\\.io(?::\\d+)?(|[/?#].*)$',
 			'resourceTypes': allDeclarativeNetRequestRuleResourceTypes,
 		},
 	});
@@ -99,21 +99,26 @@ export function getDeclarativeNetRequestRules(): chrome.declarativeNetRequest.Ru
 // to extension pages by declarativeNetRequest (Chrome blocks
 // renderer-initiated navigations to chrome-extension:// URLs with
 // ERR_BLOCKED_BY_CLIENT).
+// The patterns accept an optional ":port" and end on the path, query or
+// fragment (or nothing at all): toRewritable() produces URLs such as
+// https://name.1.web3?x=1, and a gateway link may carry a port. Rules and
+// converter must stay identical, or a navigation the rules do not rewrite is
+// also not converted and goes to real DNS (ERR_NAME_NOT_RESOLVED).
 export async function convertWeb3HttpsUrl(url: string): Promise<string | null> {
-	let match = url.match(/^https?:\/\/([^\/]+?)\.(\d+)\.web3(\/.*)?$/i);
+	let match = url.match(/^https?:\/\/([^\/]+?)\.(\d+)\.web3(?::\d+)?([\/?#].*)?$/i);
 	if (match) {
 		return chromeExtensionPrefix + web3Scheme + match[1] + '.' + match[2] + (match[3] ?? '/');
 	}
-	match = url.match(/^https?:\/\/([^\/]+?)\.web3(\/.*)?$/i);
+	match = url.match(/^https?:\/\/([^\/]+?)\.web3(?::\d+)?([\/?#].*)?$/i);
 	if (match) {
 		return chromeExtensionPrefix + web3Scheme + match[1] + (match[2] ?? '/');
 	}
-	match = url.match(/^https?:\/\/([^\/]+)\.w3eth\.io(\/.*)?$/i);
+	match = url.match(/^https?:\/\/([^\/]+)\.w3eth\.io(?::\d+)?([\/?#].*)?$/i);
 	if (match) {
 		return chromeExtensionPrefix + web3Scheme + match[1] + '.eth' + (match[2] ?? '/');
 	}
 	// Numeric chain ID label: name.<chainId>.w3link.io
-	match = url.match(/^https?:\/\/([^\/]+)\.(\d+)\.w3link\.io(\/.*)?$/i);
+	match = url.match(/^https?:\/\/([^\/]+)\.(\d+)\.w3link\.io(?::\d+)?([\/?#].*)?$/i);
 	if (match) {
 		return chromeExtensionPrefix + web3Scheme + match[1] + '.' + match[2] + (match[3] ?? '/');
 	}

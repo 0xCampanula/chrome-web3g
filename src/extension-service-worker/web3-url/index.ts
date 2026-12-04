@@ -8,10 +8,12 @@ const httpsScheme = 'https://';
 // The final numeric hostname label is the chain ID. Unlike the legacy
 // ":chainId" form, this is not mistaken for a TCP port by browsers and has
 // no 65535 limit: web3://name.11155111/path
-const web3UrlRegex = /^web3:\/\/(?:|(?<userInfo>[^@]+)@)(?!\.)(?<hostname>[^:\/]+?)(?<!\.)(?:\.(?<chainId>[1-9]\d*))?(?<path>|\/.*)$/i;
+// "?" and "#" end the hostname: web3://name?x=1 is a query, not a host called
+// "name?x=1".
+const web3UrlRegex = /^web3:\/\/(?:|(?<userInfo>[^@]+)@)(?!\.)(?<hostname>[^:\/?#]+?)(?<!\.)(?:\.(?<chainId>[1-9]\d*))?(?<path>|[\/?#].*)$/i;
 // Rewritable URLs use the same numeric label before the fictitious TLD:
 // https://name.<chainId>.web3/...
-const rewritableUrlRegex = /^https?:\/\/(?:|(?<userInfo>[^@]+)@)(?!\.)(?<hostname>[^:\/]+?)(?<!\.)(?:\.(?<chainId>[1-9]\d*)|)\.web3(?<path>|\/.*)$/i;
+const rewritableUrlRegex = /^https?:\/\/(?:|(?<userInfo>[^@]+)@)(?!\.)(?<hostname>[^:\/?#]+?)(?<!\.)(?:\.(?<chainId>[1-9]\d*)|)\.web3(?<path>|[\/?#].*)$/i;
 const testHttpUrl = 'https://test.null';
 const testHttpUrlLength = testHttpUrl.length;
 const fictitiousWeb3Tld = '.web3';
