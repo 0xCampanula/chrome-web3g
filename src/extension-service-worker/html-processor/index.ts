@@ -9,13 +9,20 @@ const web3ScriptInlineScheme = 'web3scriptinline://';
 const web3ScriptInitScheme = 'web3scriptinit://';
 const web3StylesheetScheme = 'web3stylesheet://';
 const web3FaviconScheme = 'web3favicon://';
-const htmlTagRegex = /<html(?:\s[^>]*)?>/i;
-const headTagRegex = /<head(?:\s[^>]*)?>/i;
+// Matches everything between the tag name and the closing ">": attribute
+// text, where a ">" inside a quoted attribute value must not end the tag.
+// A plain "[^>]*" would stop at that ">" and cut the tag in half
+// (<script data-x="a>b"> would become <script data-x), which then also
+// swallows the element body into the following text.
+const tagAttributeArea = '(?:[^>"\']|"[^"]*"|\'[^\']*\')*';
+const htmlTagRegex = new RegExp('<html(?:\\s' + tagAttributeArea + ')?>', 'i');
+const headTagRegex = new RegExp('<head(?:\\s' + tagAttributeArea + ')?>', 'i');
 // Leading doctype, optionally preceded by whitespace/comments only.
 const doctypePrefixRegex = /^\s*(?:<!--[\s\S]*?-->\s*)*<!doctype[^>]*>/i;
-const baseTagRegexGlobal = /<base(?:\s[^>]*)?>/gi;
-const linkTagRegexGlobal = /<link(|\s[^>]*)>/gi;
-const scriptStartTagRegexGlobal = /<script((?:\s[^>]*)?)>/gi;
+const baseTagRegexGlobal = new RegExp('<base(?:\\s' + tagAttributeArea + ')?>', 'gi');
+const linkTagRegexGlobal = new RegExp('<link((?:\\s' + tagAttributeArea + ')?)>', 'gi');
+// The leading "\\s" keeps "<scripty>" (an unknown tag) from matching.
+const scriptStartTagRegexGlobal = new RegExp('<script((?:\\s' + tagAttributeArea + ')?)>', 'gi');
 const scriptEndTagRegexGlobal = /<\/script\s*>/gi;
 // Attribute names may carry a framework prefix (":src" for v-bind:src,
 // "@click", "v-bind:src"): matching only word characters would split them
@@ -29,14 +36,24 @@ const cssAtRuleRegex = /^@(?:-|font|charset|keyframes|media)\b/i;
 // Handles double-quoted, single-quoted, unquoted, and naked attributes,
 // including quoted values that contain whitespace.
 // A naked attribute (no '=') yields a null value.
+// Values are HTML-entity decoded here, so that renderAttribute() (which
+// encodes) reproduces the original text: without the decode, a "&amp;" in the
+// source became "&amp;amp;" on the way out, and a script/stylesheet URL such
+// as "app.js?v=1&amp;t=2" was fetched with a literal "&amp;" in its query.
+// isAttributeValue is essential: it applies the HTML rule that an ampersand
+// without a trailing semicolon is NOT a character reference when followed by
+// an alphanumeric ("?a=1&notify=2" must not turn into "?a=1&not;ify=2").
 function parseAttributes(attrString: string): Array<[string, string | null]> {
 	const attrs: Array<[string, string | null]> = [];
+	if (attrString == null) {
+		return attrs;
+	}
 	attributeTokenRegexGlobal.lastIndex = 0;
 	let m: RegExpExecArray | null;
 	while ((m = attributeTokenRegexGlobal.exec(attrString)) !== null) {
 		const name = m[1];
 		const value = m[2] !== undefined ? m[2] : (m[3] !== undefined ? m[3] : (m[4] !== undefined ? m[4] : null));
-		attrs.push([name, value]);
+		attrs.push([name, value === null ? null : he.decode(value, {'isAttributeValue': true})]);
 	}
 	return attrs;
 }
@@ -53,10 +70,15 @@ function renderAttribute(name: string, value: string | null): string {
 // Quote-aware: '<' and '>' only count as tag boundaries when not inside a
 // quote, so a "<script>" that is itself text inside e.g. srcdoc="..." is
 // recognized as an attribute value rather than a real tag to rewrite.
+// The backwards scan is bounded: the answer only depends on the enclosing
+// start tag, and an unbounded scan would make the caller quadratic in the page
+// size (one full scan per tag).
+const attributeScanBackLimit = 16384;
 function isInsideAttributeValue(code: string, position: number): boolean {
 	let i = position - 1;
 	let quote: string | null = null;
-	while (i >= 0) {
+	const stopAt = position - attributeScanBackLimit;
+	while (i >= 0 && i >= stopAt) {
 		const c = code[i];
 		if (quote !== null) {
 			if (c === quote) {
@@ -70,6 +92,8 @@ function isInsideAttributeValue(code: string, position: number): boolean {
 		}
 		i--;
 	}
+	// No tag boundary within the window (or at all): assume an open quote is
+	// real, i.e. keep the tag untouched rather than corrupting an attribute.
 	return quote !== null;
 }
 
@@ -82,18 +106,24 @@ function isInsideAttributeValue(code: string, position: number): boolean {
 // forward, so one pass stays linear.
 function replaceScriptTags(code: string, replacer: (tag: string, attributes: string, body: string) => string): string {
 	let output = '';
+	// End of the last copied range, and the position the next scan starts at.
+	// They are distinct: a skipped match (see below) advances only the scan,
+	// so the skipped text is still copied later -- a single shared cursor
+	// silently dropped the whole document prefix in front of it.
 	let position = 0;
+	let searchFrom = 0;
 	while (true) {
-		scriptStartTagRegexGlobal.lastIndex = position;
+		scriptStartTagRegexGlobal.lastIndex = searchFrom;
 		const startMatch = scriptStartTagRegexGlobal.exec(code);
 		if (startMatch === null) {
 			break;
 		}
 		// A <script> can appear as text inside a quoted attribute value (most
-		// often an iframe srcdoc). Rewriting it would corrupt the attribute,
-		// so skip such matches and keep scanning forward.
-		if (isInsideAttributeValue(code, startMatch.index)) {
-			position = scriptStartTagRegexGlobal.lastIndex;
+		// often an iframe srcdoc) or inside a comment. Rewriting it would
+		// corrupt the attribute (or comment), so skip such matches and keep
+		// scanning forward.
+		if (isInsideAttributeValue(code, startMatch.index) || isInsideOpenComment(code, startMatch.index)) {
+			searchFrom = scriptStartTagRegexGlobal.lastIndex;
 			continue;
 		}
 		const bodyStart = scriptStartTagRegexGlobal.lastIndex;
@@ -110,6 +140,7 @@ function replaceScriptTags(code: string, replacer: (tag: string, attributes: str
 			startMatch[1],
 			code.substring(bodyStart, endMatch.index));
 		position = scriptEndTagRegexGlobal.lastIndex;
+		searchFrom = position;
 	}
 	return output + code.substring(position);
 }
@@ -322,8 +353,22 @@ export class htmlProcessor {
 
 	// Rewrites HTML code to work in a chrome-extension context.
 	processHtml = (code: string): string => {
-		code = code.replaceAll(baseTagRegexGlobal, '');
-		code = code.replaceAll(linkTagRegexGlobal, this.processHTMLLinkTag);
+		// A tag name that is only text -- inside an unterminated comment, or
+		// inside a quoted attribute value such as an iframe's srcdoc -- must be
+		// left byte-for-byte: rewriting it would alter the attribute/comment.
+		// The offsets reported by replace() are relative to the string being
+		// replaced, so each pass checks against that exact string.
+		const isTextAt = (text: string, position: number): boolean => {
+			return isInsideOpenComment(text, position) || isInsideAttributeValue(text, position);
+		};
+		const baseSource = code;
+		code = code.replace(baseTagRegexGlobal, (match: string, offset: number): string => {
+			return isTextAt(baseSource, offset) ? match : '';
+		});
+		const linkSource = code;
+		code = code.replace(linkTagRegexGlobal, (match: string, linkAttributes: string, offset: number): string => {
+			return isTextAt(linkSource, offset) ? match : this.processHTMLLinkTag(match, linkAttributes);
+		});
 		code = replaceScriptTags(code, this.processHTMLScriptTag);
 		const headMatch = code.match(headTagRegex);
 		const htmlMatch = code.match(htmlTagRegex);
@@ -402,6 +447,22 @@ export function looksLikeHTML(code: string): boolean {
 		return true;
 	}
 	return false;
+}
+
+// Returns whether the given string looks like an XML document rather than
+// HTML: an SVG image, or any document opening with an XML declaration.
+// These are NOT HTML and must not be run through the HTML rewriter, but a
+// browser still renders them as a document when navigated to, so the caller
+// has to serve them with a sandboxing CSP instead of forwarding them raw:
+// an SVG can carry <script>, and that script would run on the extension
+// origin, where the injected init script (which nulls out chrome.*) never
+// gets a chance to install itself.
+export function looksLikeXMLDocument(code: string): boolean {
+	const lowerCode = code.trimStart().toLowerCase();
+	if (lowerCode.startsWith('<?xml')) {
+		return true;
+	}
+	return lowerCode.startsWith('<svg');
 }
 
 // Returns whether the given string looks like CSS.

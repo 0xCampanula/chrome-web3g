@@ -11,13 +11,9 @@
 <script src="/options/bootstrap.raw.js"></script>
 <script src="/options/options.js"></script>
 
-<div id="ethereum-logo">
-	<img class="logo" src="/options/ethereum.svg" alt="Ethereum" />
-</div>
-
 <div id="chain-configs" class="card preflight">
 	<div class="card-body action">
-		<form method="POST" action="#">
+		<div class="settings-body">
 			<h2>区块链RPC配置</h2>
 			<p>
 				浏览器通过RPC访问合约数据，你可以使用公共RPC或私有RPC。点击右侧切换RPC，也可添加RPC
@@ -28,7 +24,7 @@
 					<th scope="col" class="column-configured-providers">当前RPC</th>
 					<th scope="col" class="column-public-providers">
 						<span>RPC列表</span>
-						<button class="btn btn-success rpc-endpoints-use-public">自动配置</button>
+						<button type="button" class="btn btn-success rpc-endpoints-use-public">自动配置</button>
 					</th>
 				</thead>
 				<tbody id="chain-configs-tbody">
@@ -40,11 +36,11 @@
 					<input id="custom-chain-id" type="number" min="1" class="form-control" placeholder="ChainID" />
 					<input id="custom-chain-name" type="text" class="form-control" placeholder="名称（可选）" />
 					<input id="custom-chain-rpc" type="text" class="form-control" placeholder="https://rpc.example.com" />
-					<button id="add-custom-chain-btn" class="btn btn-primary">添加</button>
+					<button id="add-custom-chain-btn" type="button" class="btn btn-primary">添加</button>
 				</div>
 				<span id="add-custom-chain-error" class="add-provider-error"></span>
 			</div>
-		</form>
+		</div>
 	</div>
 </div>
 </body>

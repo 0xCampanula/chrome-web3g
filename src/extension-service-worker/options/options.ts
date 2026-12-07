@@ -364,18 +364,22 @@ class chainConfigs {
 	// way to use an endpoint that sends no Access-Control-Allow-Origin header.
 	// The request has to run inside a user gesture, so each action asks for the
 	// endpoints it is about to contact before it touches the network.
-	requestHostPermissions = async (endpointURLs: string[], useWildcard: boolean = false): Promise<void> => {
-		let origins: string[] = useWildcard ? ['http://*/*', 'https://*/*'] : [];
-		if (!useWildcard) {
-			for (const endpointURL of endpointURLs) {
-				try {
-					const origin = new URL(endpointURL).origin;
-					if (origin != 'null' && origins.indexOf(origin + '/*') == -1) {
-						origins.push(origin + '/*');
-					}
+	// Only the concrete origins passed in are ever requested. A wildcard grant
+	// ("http://*/*" / "https://*/*") must not be asked for: web3 pages run on
+	// this extension's origin, and the cross-origin proxy grants CORS to every
+	// request coming from that origin -- so a broad grant would let any
+	// on-chain page read arbitrary https hosts through the proxy, defeating
+	// the same-origin policy for the whole browser.
+	requestHostPermissions = async (endpointURLs: string[]): Promise<void> => {
+		let origins: string[] = [];
+		for (const endpointURL of endpointURLs) {
+			try {
+				const origin = new URL(endpointURL).origin;
+				if (origin != 'null' && origins.indexOf(origin + '/*') == -1) {
+					origins.push(origin + '/*');
 				}
-				catch (e) {/** an unparseable endpoint cannot be granted: skip it */}
 			}
+			catch (e) {/** an unparseable endpoint cannot be granted: skip it */}
 		}
 		if (origins.length == 0) {
 			return;
@@ -483,10 +487,21 @@ class chainConfigs {
 		const originalText = button.text();
 		button.prop('disabled', true);
 		button.text('测速中...');
-		// The benchmark contacts every chain's endpoints, so ask for the broad
-		// grant once instead of listing hundreds of hosts in one prompt. Without
-		// it every endpoint that sends no CORS header fails (and logs) here.
-		await this.requestHostPermissions([], true);
+		// The benchmark contacts every public endpoint of the chains it is about
+		// to configure, so exactly those origins are requested -- as a single
+		// prompt, before any probe runs (the grant must happen inside the click's
+		// user activation, and a second request would no longer have it).
+		const endpointsToProbe: string[] = [];
+		for (const chainRow of allChainRows) {
+			const chainConfig = await config.getChainConfig(parseInt(chainRow.attr('data-chain-id')));
+			if (chainConfig == null || chainConfig.Custom) {
+				continue;
+			}
+			for (const endpointURL of chainConfig.DefaultEndpoints) {
+				endpointsToProbe.push(endpointURL);
+			}
+		}
+		await this.requestHostPermissions(endpointsToProbe);
 		try {
 			await this.runWithConcurrency(allChainRows, this.autoConfigConcurrency, (chainRow) => this.pickFastestEndpoint(chainRow));
 		} finally {

@@ -1,6 +1,6 @@
 {
   "name": "chrome-web3",
-  "version": "0.4.2-b",
+  "version": "0.4.3",
   "description": "Access web3:// URLs.",
   "main": "index.js",
   "license": "MIT",
@@ -21,15 +21,16 @@
   },
   "private": true,
   "scripts": {
-    "build-options": "WEBPACK_ENTRY=chrome-web3-extension-options yarn webpack",
-    "build-extension": "WEBPACK_ENTRY=chrome-web3-extension-service-worker yarn webpack",
-    "copy-static": "cp -ar src/manifest.json src/static dist/chrome-web3-extension/",
-    "build": "yarn build-options && yarn build-extension && yarn copy-static"
+    "build-options": "node build.js chrome-web3-extension-options",
+    "build-extension": "node build.js chrome-web3-extension-service-worker",
+    "copy-static": "node build.js copy-static",
+    "build": "node build.js",
+    "typecheck": "tsc --noEmit -p src/extension-service-worker/tsconfig.json && tsc --noEmit -p src/extension-service-worker/options/tsconfig.json"
   },
   "dependencies": {
     "buffer": "^6.0.3",
     "he": "^1.2.0",
     "js-base64": "^3.7.5",
-    "web3gprotocol": "^1.0.1"
+    "web3gprotocol": "^1.0.4"
   }
 }

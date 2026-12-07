@@ -4,7 +4,6 @@ const optionsJQueryJS = require('./../options/jquery.raw.js').default;
 const optionsBootstrapCSS = require('./../options/bootstrap.css').default;
 const optionsCSS = require('./../options/options.scss').default;
 const optionsJS = require('raw-loader!@chrome-web3-extension-options/options.js').default;
-const optionsEthereumSVG = require('./../options/ethereum.svg').default;
 const notFoundHtml = require('./../options/not-found.html').default;
 
 const optionsChainsArbitrumOne = require('./../options/chains/arb1.webp');
@@ -70,7 +69,6 @@ const assets: {[url: string]: assetEntry} = {
 	'options/bootstrap.css':          {'data': optionsBootstrapCSS,   'mimeType': 'text/css; charset=utf-8'},
 	'options/options.css':            {'data': optionsCSS,            'mimeType': 'text/css; charset=utf-8'},
 	'options/options.js':             {'data': optionsJS,             'mimeType': 'text/javascript; charset=utf-8'},
-	'options/ethereum.svg':           {'data': optionsEthereumSVG,    'mimeType': 'image/svg+xml'},
 	'options/chains/arb1.webp':       {'data': stringToUint8(optionsChainsArbitrumOne), 'mimeType': 'image/webp'},
 	'options/chains/avax.webp':       {'data': stringToUint8(optionsChainsAvalanche),   'mimeType': 'image/webp'},
 	'options/chains/bnb.webp':        {'data': stringToUint8(optionsChainsBNB),         'mimeType': 'image/webp'},

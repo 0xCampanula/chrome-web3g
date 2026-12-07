@@ -1,6 +1,43 @@
 const chromeExtensionPrefix = chrome.runtime.getURL('/');
-const chromeExtensionPrefixLength = chromeExtensionPrefix.length;
 const web3Scheme = 'web3://';
+
+// Short chain names served by the *.w3link.io gateway, mapped to the chain id
+// this extension serves them from. The gateway documents more of them
+// (arb-nova, matic, maticmum, zkevmtest, qkc-s0, qkc-d-s0,
+// storyprotocoltest, injective); those are deliberately absent: rewriting one
+// would turn a working gateway URL into a "chain not found" error, because this
+// extension has no endpoints for it. Leaving them alone lets the request go to
+// the remote gateway, which does serve them.
+// Every entry must also exist in web3gprotocol's chain list with the same id
+// (see chainlist.js shortName) -- a name that resolves to a chain the client
+// cannot reach is worse than no rewrite at all. Names are lowercased because
+// the gateway's host labels are.
+const w3linkShortNames: Array<[string, number]> = [
+	['eth', 1],
+	['sep', 11155111],
+	['oeth', 10],
+	['arb1', 42161],
+	['metis-andromeda', 1088],
+	['bnb', 56],
+	['bnbt', 97],
+	['avax', 43114],
+	['fuji', 43113],
+	['base', 8453],
+];
+
+// Escape a short name for use inside a regexFilter (only "-" and "_" occur,
+// but a future name must not be able to change the rule's meaning).
+const escapeForRegex = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const w3linkShortNameToChainId = (shortName: string): number | null => {
+	const wanted = shortName.toLowerCase();
+	for (const [name, chainId] of w3linkShortNames) {
+		if (name === wanted) {
+			return chainId;
+		}
+	}
+	return null;
+};
 
 // List of all declarativeNetRequest rule resource types. Top-level
 // navigations (MAIN_FRAME) are intentionally excluded: they are handled by
@@ -21,74 +58,70 @@ const allDeclarativeNetRequestRuleResourceTypes: chrome.declarativeNetRequest.Re
 	chrome.declarativeNetRequest.ResourceType.OTHER,
 ];
 
+// A gateway rule is always the same pair: match a gateway URL, substitute the
+// internal extension URL. Building them from one factory keeps the condition
+// and the action from drifting apart, which matters because
+// convertWeb3HttpsUrl() below must mirror every rule exactly (a URL the rules
+// do not rewrite is also not converted, and goes to real DNS).
+const redirectRule = (id: number, priority: number, regexFilter: string, regexSubstitution: string): chrome.declarativeNetRequest.Rule => ({
+	'id': id,
+	'priority': priority,
+	'action': {
+		'type': chrome.declarativeNetRequest.RuleActionType.REDIRECT,
+		'redirect': {
+			'regexSubstitution': regexSubstitution,
+		},
+	},
+	'condition': {
+		'regexFilter': regexFilter,
+		'resourceTypes': allDeclarativeNetRequestRuleResourceTypes,
+	},
+});
+
 // Generate declarativeNetRequest redirect rules for redirecting requests
 // to the extension service worker.
 export function getDeclarativeNetRequestRules(): chrome.declarativeNetRequest.Rule[] {
-	let rules: chrome.declarativeNetRequest.Rule[] = [
-		// Internal *.web3 rewrite rule, variant with the chain ID encoded as an
-		// extra subdomain label: https://name.<chainId>.web3/path
+	const rules: chrome.declarativeNetRequest.Rule[] = [
+		// Internal *.web3 rewrite, chain ID encoded as an extra subdomain label:
+		// https://name.<chainId>.web3/path -> web3://name.<chainId>/path
 		// (higher priority than the plain variant below, which also matches).
-		{
-			'id': 1,
-			'priority': 2,
-			'action': {
-				'type': chrome.declarativeNetRequest.RuleActionType.REDIRECT,
-				'redirect': {
-					'regexSubstitution': chromeExtensionPrefix + web3Scheme + '\\1' + '.' + '\\2' + '\\3',
-				},
-			},
-			'condition': {
-				'regexFilter': '^https?://([^/]+?)\\.(\\d+)\\.web3(?::\\d+)?(|[/?#].*)$',
-				'resourceTypes': allDeclarativeNetRequestRuleResourceTypes,
-			},
-		},
-		// Internal *.web3 rewrite rule, plain variant: https://name.web3/path
-		{
-			'id': 2,
-			'priority': 1,
-			'action': {
-				'type': chrome.declarativeNetRequest.RuleActionType.REDIRECT,
-				'redirect': {
-					'regexSubstitution': chromeExtensionPrefix + web3Scheme + '\\1\\2',
-				},
-			},
-			'condition': {
-				'regexFilter': '^https?://([^/]+?)\\.web3(?::\\d+)?(|[/?#].*)$',
-				'resourceTypes': allDeclarativeNetRequestRuleResourceTypes,
-			},
-		},
-		// Special-case *.w3eth.io rewrite rule:
-		{
-			'id': 1000,
-			'priority': 1,
-			'action': {
-				'type': chrome.declarativeNetRequest.RuleActionType.REDIRECT,
-				'redirect': {
-					'regexSubstitution': chromeExtensionPrefix + web3Scheme + '\\1.eth\\2',
-				},
-			},
-			'condition': {
-				'regexFilter': '^https?://([^/]+)\\.w3eth\\.io(?::\\d+)?(|[/?#].*)$',
-				'resourceTypes': allDeclarativeNetRequestRuleResourceTypes,
-			},
-		},
+		redirectRule(1, 2,
+			'^https?://([^/]+?)\\.(\\d+)\\.web3(?::\\d+)?(|[/?#].*)$',
+			chromeExtensionPrefix + web3Scheme + '\\1' + '.' + '\\2' + '\\3'),
+		// Internal *.web3 rewrite, plain variant: https://name.web3/path
+		redirectRule(2, 1,
+			'^https?://([^/]+?)\\.web3(?::\\d+)?(|[/?#].*)$',
+			chromeExtensionPrefix + web3Scheme + '\\1\\2'),
+		// *.w3eth.io single-chain gateway, name form:
+		// https://name.w3eth.io/path -> web3://name.eth/path
+		redirectRule(1000, 1,
+			'^https?://([^/]+)\\.w3eth\\.io(?::\\d+)?(|[/?#].*)$',
+			chromeExtensionPrefix + web3Scheme + '\\1.eth\\2'),
+		// *.w3eth.io, contract address form:
+		// https://0x79a7...243.w3eth.io/render/78/0 -> web3://0x79a7...243/render/78/0
+		// Higher priority than the rule above, which would otherwise append
+		// ".eth" to the address and turn it into an unresolvable hostname.
+		redirectRule(1009, 2,
+			'^https?://(0x[0-9a-fA-F]{40})\\.w3eth\\.io(?::\\d+)?(|[/?#].*)$',
+			chromeExtensionPrefix + web3Scheme + '\\1\\2'),
+		// *.w3link.io all-chains gateway, numeric chain ID label:
+		// https://name.<chainId>.w3link.io/path -> web3://name.<chainId>/path
+		redirectRule(1001, 1,
+			'^https?://([^/]+)\\.(\\d+)\\.w3link\\.io(?::\\d+)?(|[/?#].*)$',
+			chromeExtensionPrefix + web3Scheme + '\\1' + '.' + '\\2' + '\\3'),
 	];
-	// w3link supports numeric chain IDs only; EIP-3770 short names are not
-	// resolved. https://name.<chainId>.w3link.io/path -> web3://name.<chainId>/path
-	rules.push({
-		'id': 1001,
-		'priority': 1,
-		'action': {
-			'type': chrome.declarativeNetRequest.RuleActionType.REDIRECT,
-			'redirect': {
-				'regexSubstitution': chromeExtensionPrefix + web3Scheme + '\\1' + '.' + '\\2' + '\\3',
-			},
-		},
-		'condition': {
-			'regexFilter': '^https?://([^/]+)\\.(\\d+)\\.w3link\\.io(?::\\d+)?(|[/?#].*)$',
-			'resourceTypes': allDeclarativeNetRequestRuleResourceTypes,
-		},
-	});
+	// *.w3link.io short chain name label, as published by the gateway:
+	// https://name.sep.w3link.io/path -> web3://name.11155111/path
+	// The web3:// grammar carries numeric chain ids only, so the short name is
+	// resolved here rather than passed through. One rule per name (a regex
+	// substitution cannot map a name to an id), starting at 1100 so the ids stay
+	// clear of the historical 1001-1006 gateway rules.
+	let shortNameRuleId = 1100;
+	for (const [shortName, chainId] of w3linkShortNames) {
+		rules.push(redirectRule(shortNameRuleId++, 1,
+			'^https?://([^/]+)\\.' + escapeForRegex(shortName) + '\\.w3link\\.io(?::\\d+)?(|[/?#].*)$',
+			chromeExtensionPrefix + web3Scheme + '\\1' + '.' + chainId + '\\2'));
+	}
 	return rules;
 }
 
@@ -113,6 +146,10 @@ export async function convertWeb3HttpsUrl(url: string): Promise<string | null> {
 	if (match) {
 		return chromeExtensionPrefix + web3Scheme + match[1] + (match[2] ?? '/');
 	}
+	match = url.match(/^https?:\/\/(0x[0-9a-fA-F]{40})\.w3eth\.io(?::\d+)?([\/?#].*)?$/i);
+	if (match) {
+		return chromeExtensionPrefix + web3Scheme + match[1] + (match[2] ?? '/');
+	}
 	match = url.match(/^https?:\/\/([^\/]+)\.w3eth\.io(?::\d+)?([\/?#].*)?$/i);
 	if (match) {
 		return chromeExtensionPrefix + web3Scheme + match[1] + '.eth' + (match[2] ?? '/');
@@ -121,6 +158,16 @@ export async function convertWeb3HttpsUrl(url: string): Promise<string | null> {
 	match = url.match(/^https?:\/\/([^\/]+)\.(\d+)\.w3link\.io(?::\d+)?([\/?#].*)?$/i);
 	if (match) {
 		return chromeExtensionPrefix + web3Scheme + match[1] + '.' + match[2] + (match[3] ?? '/');
+	}
+	// Short chain name label: name.<shortName>.w3link.io. Only the names in
+	// w3linkShortNames are rewritten; any other label is left to the remote
+	// gateway (see the table's comment).
+	match = url.match(/^https?:\/\/([^\/]+)\.([a-z0-9-]+)\.w3link\.io(?::\d+)?([\/?#].*)?$/i);
+	if (match) {
+		const chainId = w3linkShortNameToChainId(match[2]);
+		if (chainId !== null) {
+			return chromeExtensionPrefix + web3Scheme + match[1] + '.' + chainId + (match[3] ?? '/');
+		}
 	}
 	return null;
 }

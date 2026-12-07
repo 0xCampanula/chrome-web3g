@@ -52,12 +52,14 @@ const criticalChainIDs: number[] = [
 	1829,     // PlayBlock
 ];
 
-// Chains dropped from this extension even though the shared web3gprotocol
+// Chains to hide from the options page even though the shared web3gprotocol
 // chain list still ships them. That list is also consumed by the CLI and the
-// SDK, so the removal stays scoped here instead of changing the dependency.
-const removedChainIDs: number[] = [
-	100011,   // QuarkChain L2
-];
+// SDK, so a removal scoped to this extension belongs here instead of in the
+// dependency.
+// Currently empty: the only chain it listed has been dropped from the shared
+// chain list itself. The hook stays for the next chain that has to disappear
+// from this extension before it is removed upstream.
+const removedChainIDs: number[] = [];
 
 // Bundled icon file per chain short name (served by options-handler under
 // options/chains/). Chains without an entry show no icon.
@@ -102,17 +104,20 @@ const chainIconFiles: {[shortName: string]: string} = {
 // ("Mainnet", "C-Chain") where the short form reads better. Chains without an
 // entry keep the name from the chain list untouched.
 const chainDisplayNames: {[chainID: number]: string} = {
+	56:     'BNB',
+	97:     'BNB Testnet',
 	43114:  'Avalanche',
 	43113:  'Avalanche Fuji',
 	169:    'Manta',
 	4326:   'MegaETH',
 	324:    'zkSync',
 	36900:  'ADI',
+	480:    'World',
 	2020:   'Ronin',
 	1088:   'Metis',
 	3344:   'Pentagon',
 	97741:  'Pepe Unchained',
-	1890:   'Lightlink Phoenix',
+	1890:   'Lightlink',
 	660279: 'Xai',
 };
 
@@ -235,9 +240,14 @@ export class Config {
 	chainConfigs: ChainConfig[];
 	chainConfigsByID: ChainConfigMapping;
 	// Cached initialization run. Every caller awaits the same promise, so
-	// concurrent callers cannot race into a partially loaded configuration and
-	// the storage listener below is registered exactly once.
+	// concurrent callers cannot race into a partially loaded configuration
+	// and the storage listener below is registered exactly once.
 	protected initialization: Promise<void> = null;
+	// Set once the storage listener is attached. initializeOnce() re-runs after
+	// a failed initialization (initialize() clears the cached promise), so
+	// without this flag a single failure duplicates the listener and every
+	// later configuration change then triggers several reloads.
+	protected storageListenerRegistered = false;
 
 	constructor() {
 		this.chainConfigs = [];
@@ -264,7 +274,10 @@ export class Config {
 				[keyVersion]: configurationVersion,
 			});
 		}
-		chrome.storage.onChanged.addListener(this.reload);
+		if (!this.storageListenerRegistered) {
+			chrome.storage.onChanged.addListener(this.reload);
+			this.storageListenerRegistered = true;
+		}
 		// Note: an incompatible stored version is not fatal -- reload() resets
 		// the configuration to defaults instead of breaking the extension.
 		await this.reload();

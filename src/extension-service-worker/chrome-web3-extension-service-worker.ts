@@ -1,7 +1,7 @@
 import { developmentMode } from './development-mode';
 import { web3Url } from './web3-url';
 import { web3Client, web3FetchResult } from './web3-request';
-import { htmlProcessor, looksLikeHTML, looksLikeCSS } from './html-processor';
+import { htmlProcessor, looksLikeHTML, looksLikeXMLDocument, looksLikeCSS } from './html-processor';
 import { initScript } from './init-script';
 import { getDeclarativeNetRequestRules, getAllPastDeclarativeNetRequestRuleIds, convertWeb3HttpsUrl } from './declarative-net-request-rules';
 import { getConfig } from './config';
@@ -38,7 +38,6 @@ const web3ScriptInlineScheme = 'web3scriptinline://';
 const web3ScriptInitScheme = 'web3scriptinit://';
 const web3FaviconScheme = 'web3favicon://';
 const web3StylesheetScheme = 'web3stylesheet://';
-const web3DevNullScheme = 'web3devnull://';
 const httpScheme = 'http://';
 const httpsScheme = 'https://';
 const staticOptionsPage = 'static/options.html';
@@ -80,6 +79,11 @@ const externalScriptMaxBytes = 5 * 1024 * 1024;
 // served: forwarding it unrewritten would leave chain-controlled markup
 // running on the extension origin without the injected init script.
 const htmlMaxRewriteBytes = 8 * 1024 * 1024;
+// CSP served with chain-supplied XML/SVG documents (see serveWeb3Request).
+// "sandbox" drops the document onto an opaque origin and disables script, and
+// the remaining directives keep the document from loading anything; style is
+// allowed inline so an SVG keeps its appearance.
+const xmlDocumentCsp = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:";
 
 // Web3 URL client.
 const client = new web3Client();
@@ -203,6 +207,16 @@ function declaresHtml(mimeType: string | null): boolean {
 	return normalizedMimeType == 'text/html' || normalizedMimeType == 'application/xhtml+xml';
 }
 
+// Returns whether the chain declared a non-HTML XML document type. Those are
+// served as authored (they cannot be rewritten), but under a sandboxing CSP:
+// see the call site in serveWeb3Request.
+function declaresXmlDocument(mimeType: string | null): boolean {
+	const normalizedMimeType = normalizeMimeType(mimeType);
+	return normalizedMimeType == 'image/svg+xml'
+		|| normalizedMimeType == 'text/xml'
+		|| normalizedMimeType == 'application/xml';
+}
+
 // Normalizes a charset label to one the TextDecoder constructor accepts,
 // falling back to utf-8 for anything unrecognized (an unknown label would
 // make TextDecoder throw and abort the whole rewrite).
@@ -239,21 +253,24 @@ function detectCharset(bytes: Uint8Array, contentType: string | null): string {
 	return 'utf-8';
 }
 
+// Compares a fixed ASCII marker against the bytes at `start`. The magic-number
+// detectors below each used to carry their own copy of this loop.
+function asciiAt(bytes: Uint8Array, start: number, text: string): boolean {
+	if (bytes.length < start + text.length) {
+		return false;
+	}
+	for (let i = 0; i < text.length; i++) {
+		if (bytes[start + i] != text.charCodeAt(i)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 // Returns whether the given bytes are a known binary container (PDF, ZIP,
 // gzip, OLE/CFB, or one of the media/image formats detected below).
 function hasBinaryMagic(bytes: Uint8Array): boolean {
-	const ascii = (start: number, text: string): boolean => {
-		if (bytes.length < start + text.length) {
-			return false;
-		}
-		for (let i = 0; i < text.length; i++) {
-			if (bytes[start + i] != text.charCodeAt(i)) {
-				return false;
-			}
-		}
-		return true;
-	};
-	if (ascii(0, '%PDF-') || ascii(0, 'PK\u0003\u0004') || ascii(0, '\u001f\u008b')) {
+	if (asciiAt(bytes, 0, '%PDF-') || asciiAt(bytes, 0, 'PK\u0003\u0004') || asciiAt(bytes, 0, '\u001f\u008b')) {
 		return true;
 	}
 	if (bytes.length >= 4 && bytes[0] == 0xD0 && bytes[1] == 0xCF && bytes[2] == 0x11 && bytes[3] == 0xE0) {
@@ -280,45 +297,34 @@ function looksBinary(bytes: Uint8Array): boolean {
 // catch top-level media navigations (which must get the player page instead
 // of a download) and as a content-type fallback when the chain reports none.
 function detectMediaMimeType(bytes: Uint8Array): string | null {
-	const ascii = (start: number, text: string): boolean => {
-		if (bytes.length < start + text.length) {
-			return false;
-		}
-		for (let i = 0; i < text.length; i++) {
-			if (bytes[start + i] != text.charCodeAt(i)) {
-				return false;
-			}
-		}
-		return true;
-	};
 	// MP4 family: 'ftyp' box at offset 4; the major brand distinguishes
 	// audio-only files ('M4A ').
-	if (ascii(4, 'ftyp')) {
-		return ascii(8, 'M4A') ? 'audio/mp4' : 'video/mp4';
+	if (asciiAt(bytes, 4, 'ftyp')) {
+		return asciiAt(bytes, 8, 'M4A') ? 'audio/mp4' : 'video/mp4';
 	}
 	// WebM/MKV: EBML marker.
 	if (bytes.length >= 4 && bytes[0] == 0x1A && bytes[1] == 0x45 && bytes[2] == 0xDF && bytes[3] == 0xA3) {
 		return 'video/webm';
 	}
 	// Ogg container.
-	if (ascii(0, 'OggS')) {
+	if (asciiAt(bytes, 0, 'OggS')) {
 		return 'application/ogg';
 	}
 	// WAV / AVI: RIFF containers.
-	if (ascii(0, 'RIFF')) {
-		if (ascii(8, 'WAVE')) {
+	if (asciiAt(bytes, 0, 'RIFF')) {
+		if (asciiAt(bytes, 8, 'WAVE')) {
 			return 'audio/wav';
 		}
-		if (ascii(8, 'AVI ')) {
+		if (asciiAt(bytes, 8, 'AVI ')) {
 			return 'video/x-msvideo';
 		}
 	}
 	// MP3: ID3v2 tag or frame sync.
-	if (ascii(0, 'ID3') || (bytes.length >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)) {
+	if (asciiAt(bytes, 0, 'ID3') || (bytes.length >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)) {
 		return 'audio/mpeg';
 	}
 	// FLAC.
-	if (ascii(0, 'fLaC')) {
+	if (asciiAt(bytes, 0, 'fLaC')) {
 		return 'audio/flac';
 	}
 	return null;
@@ -375,14 +381,12 @@ function makeMediaPlayerPage(mimeType: string, path: string, mediaUrl: string): 
 		+ '<style>html,body{margin:0;height:100%;background:#0b0b0b;display:flex;'
 		+ 'align-items:center;justify-content:center;overflow:hidden}</style>'
 		+ '</head><body>'
-		+ '<div id="w3st" style="position:fixed;top:0;left:0;right:0;background:#111;color:#4f4;'
-		+ 'font:11px monospace;padding:3px 8px;white-space:nowrap;overflow:hidden;z-index:9">loading</div>'
 		+ '<' + tag + ' controls autoplay style="' + playerStyle + '">'
 		+ '<source src="' + escapeHtml(mediaUrl) + '" type="' + escapeHtml(mimeType) + '" />'
 		+ '</' + tag + '>'
-		// Live status line script. Inline scripts never run here (extension
-		// page CSP is script-src 'self'), so the player loads the bundled
-		// static/player.js instead.
+		// Autoplay kick. Inline scripts never run here (extension page CSP is
+		// script-src 'self'), so the player loads the bundled static/player.js
+		// instead.
 		+ '<script src="' + chromeExtensionPrefix + 'static/player.js"></scr' + 'ipt>'
 		+ '</body></html>';
 }
@@ -417,19 +421,45 @@ function makeErrorPage(errorMessage: string): string {
 		+ '</body></html>';
 }
 
-// Parses the start offset of a single-range "bytes=N-M" header. Returns the
-// start offset, or -1 when there is no Range header, the range is a suffix
-// range, lists several ranges, or is malformed -- all of which callers
-// serve as a plain full-file response.
-function parseRangeStart(rangeHeader: string | null): number {
+// A parsed single byte range. end is null for the open-ended form ("bytes=N-"),
+// which is what media elements use for the initial probe and for seeks.
+interface byteRange {
+	start: number;
+	end: number | null;
+}
+
+// Parses a single-range "bytes=N-" / "bytes=N-M" header. Returns null when the
+// value is absent, a suffix range ("bytes=-500"), several ranges, or malformed;
+// the caller then serves the full body, which RFC 9110 allows.
+// The range unit is case-insensitive per RFC 9110 ("bytes" is the only one
+// defined, but a client may send it in any casing).
+// Only `start` is usable for the fetch: the on-chain reader streams from a byte
+// position to the end of the file and has no way to stop early, so `end` is
+// informational. The response is NOT cut at `end` -- doing that turned every
+// requested window into its own response boundary, and each new media request
+// re-arms the chunk reader's batch + prefetch machinery (three concurrent
+// batch RPCs), which made a rate-limited endpoint answer a wall of 429s and
+// eventually broke the byte stream (PIPELINE_ERROR_READ in the demuxer).
+// Serving to the end of the file lets the media element keep reading until its
+// own buffer is full and then cancel, which is one stream per fill instead of
+// one per window.
+function parseRange(rangeHeader: string | null): byteRange | null {
 	if (rangeHeader == null) {
-		return -1;
+		return null;
 	}
-	const match = /^\s*bytes\s*=\s*(\d+)\s*-\s*(\d*)\s*$/.exec(rangeHeader);
+	const match = /^\s*bytes\s*=\s*(\d+)\s*-\s*(\d*)\s*$/i.exec(rangeHeader);
 	if (match == null) {
-		return -1;
+		return null;
 	}
-	return parseInt(match[1], 10);
+	const start = parseInt(match[1], 10);
+	if (match[2] === '') {
+		return {'start': start, 'end': null};
+	}
+	const end = parseInt(match[2], 10);
+	if (end < start) {
+		return null;
+	}
+	return {'start': start, 'end': end};
 }
 
 // Builds the HTTP Response for a successful web3 fetch result.
@@ -543,13 +573,6 @@ async function serveWeb3Request(w3url: web3Url, request?: Request, mediaRawReque
 		|| requestDest == 'video' || requestDest == 'audio'
 		|| acceptHeader.startsWith('video/') || acceptHeader.startsWith('audio/');
 	const isTopLevelNavigation = request == null || request.mode == 'navigate';
-	// Hard refresh (repeated navigation with cache:"reload") skips the
-	// persistent chunk cache read so freshly overwritten files are served;
-	// fetched chunks still refresh the cache.
-	let bypassChunkCache = false;
-	try {
-		bypassChunkCache = request != null && request.cache == 'reload';
-	} catch (e) {/** cache mode unavailable: use the cache */}
 	// A Range request ("bytes=0-" probe, or a non-zero start after the user
 	// drags the playhead) is handed to the fetch: the chunked reader answers
 	// any in-range start with a sized 206 and falls back to the plain full
@@ -557,7 +580,30 @@ async function serveWeb3Request(w3url: web3Url, request?: Request, mediaRawReque
 	// Range is honoured for every request, not just media element requests: a
 	// resumable download or a range-aware player may not look like one.
 	const rangeHeader = request != null ? request.headers.get('range') : null;
-	const byteStart = parseRangeStart(rangeHeader);
+	const requestedRange = parseRange(rangeHeader);
+	const byteStart = requestedRange == null ? -1 : requestedRange.start;
+	// Hard refresh (repeated navigation with cache:"reload") skips the
+	// persistent chunk cache read so freshly overwritten files are served;
+	// fetched chunks still refresh the cache.
+	// A Range request never bypasses it, whatever its cache mode: media
+	// responses are served with cache-control no-store, so Chrome re-requests
+	// the resource on every seek. Treating those re-requests as hard reloads
+	// made each seek re-download from the chain data that was already in the
+	// persistent cache -- the cache exists exactly to serve a re-read.
+	let bypassChunkCache = false;
+	try {
+		bypassChunkCache = request != null && request.cache == 'reload' && rangeHeader == null;
+	} catch (e) {/** cache mode unavailable: use the cache */}
+	// A <video>/<audio> element inside a web3 page is indistinguishable from a
+	// plain fetch through the signals above: its Accept is */* and
+	// sec-fetch-dest is null here. It does send a Range probe, though, so a
+	// range-carrying subresource request is treated as a raw media stream too.
+	// Without this, an in-page player is served without the media header
+	// treatment -- most importantly without cache-control no-store, which lets
+	// Chrome cache cacheable 206 entries and take the cache-assisted
+	// "restored playhead with no demuxer init data" shortcut that replays the
+	// video from the start.
+	const isRawMediaStream = isMediaElementRequest || (!isTopLevelNavigation && rangeHeader != null);
 	let result: web3FetchResult;
 	try {
 		result = await client.fetchUrl(w3url, bypassChunkCache, byteStart >= 0 ? byteStart : null);
@@ -574,34 +620,76 @@ async function serveWeb3Request(w3url: web3Url, request?: Request, mediaRawReque
 			break;
 		}
 	}
-	// Media element requests are served the raw stream as-is: no sniffing,
-	// no processing, and never the player page (which would loop).
-	if (isMediaElementRequest) {
+	// Media element requests are served the raw stream as-is: no processing,
+	// and never the player page (which would loop).
+	if (isRawMediaStream) {
 		// On-chain mime tables commonly report the nonstandard
 		// "application/mp4"; media elements expect the standard type.
-		if (mimeType == 'application/mp4') {
+		if (normalizeMimeType(mimeType) == 'application/mp4') {
 			mimeType = 'video/mp4';
 		}
-		// The chunked reader already handled the Range request: 206 with
-		// Content-Range from the requested position when the containing chunk
-		// is already downloaded or cached, otherwise the full 200 stream --
-		// always with Content-Length, which media elements need to buffer
-		// progressively. Serve it as-is, but with two media-specific header
-		// overrides:
-		// - accept-ranges: explicitly advertise byte-range support (RFC 7233);
-		//   the responses carry no other signal a media stack can rely on.
-		// - cache-control no-store: keep Chrome's HTTP cache out of media
-		//   responses entirely. Cacheable partial (206) entries let a fresh
-		//   media element (page reload) take a cache-assisted shortcut -- a
-		//   first request at the restored playhead with no demuxer init data --
-		//   which ends in a full resource reload: the stream is canceled and
-		//   re-requested from bytes=0-, replaying the video from the start.
-		//   Chain data is already accelerated by our own persistent chunk
-		//   cache, so the browser-side cache only adds this failure mode.
-		const mediaResponse = await serveWeb3Result(result, mimeType, null);
-		mediaResponse.headers.set('accept-ranges', 'bytes');
-		mediaResponse.headers.set('cache-control', 'no-store');
-		return mediaResponse;
+		const declaredMime = normalizeMimeType(mimeType);
+		// Chunked storage frequently carries no mime type for the file, and a
+		// media element handed application/octet-stream refuses to play it.
+		// Fall back to the container signature of the first bytes. Only
+		// possible when the body really starts at offset 0: a 206 served for a
+		// mid-file seek begins in the middle of the container and has no
+		// header to sniff.
+		//
+		// The same prefix decides whether this response is secretly a document.
+		// This path must never serve one: the raw marker is page-controllable
+		// (any chain page can append "?web3raw=1" to a link or a fetch), and a
+		// text/html, XML/SVG, or sniffable text/plain body served raw would
+		// render chain markup in the extension origin's realm with no injected
+		// init script -- where chrome.storage is reachable. Real media never
+		// looks like a document, so document content falls through to the
+		// rewriting / CSP-hardening paths below instead.
+		const responseStartsAtZero = (result.httpCode == null || result.httpCode != 206) || byteStart <= 0;
+		const sniffWanted = responseStartsAtZero
+			&& (declaredMime == '' || declaredMime == 'application/octet-stream' || declaredMime.startsWith('text/'));
+		let sniffedAsDocument = false;
+		if (sniffWanted) {
+			const sniffForks = result.output.tee();
+			result.output = sniffForks[1];
+			try {
+				const sniffPrefix = await readStreamPrefix(sniffForks[0], 4096);
+				const sniffText = new TextDecoder().decode(sniffPrefix);
+				sniffedAsDocument = looksLikeHTML(sniffText) || looksLikeXMLDocument(sniffText);
+				if (!sniffedAsDocument && (declaredMime == '' || declaredMime == 'application/octet-stream')) {
+					const sniffedMediaMime = detectMediaMimeType(sniffPrefix) || detectImageMimeType(sniffPrefix);
+					if (sniffedMediaMime != null) {
+						mimeType = sniffedMediaMime;
+					}
+				}
+			} catch (e) {
+				// A failed sniff must not break playback: keep the declared
+				// (or absent) type and serve the stream as it is (the declared
+				// document check below still applies).
+				sniffForks[0].cancel().catch(() => {});
+			}
+		}
+		if (!declaresHtml(mimeType) && !declaresXmlDocument(mimeType) && !sniffedAsDocument) {
+			// The chunked reader already handled the Range request: 206 with
+			// Content-Range from the requested position when the containing chunk
+			// is already downloaded or cached, otherwise the full 200 stream --
+			// always with Content-Length, which media elements need to buffer
+			// progressively. Serve it as-is, but with two media-specific header
+			// overrides:
+			// - accept-ranges: explicitly advertise byte-range support (RFC 7233);
+			//   the responses carry no other signal a media stack can rely on.
+			// - cache-control no-store: keep Chrome's HTTP cache out of media
+			//   responses entirely. Cacheable partial (206) entries let a fresh
+			//   media element (page reload) take a cache-assisted shortcut -- a
+			//   first request at the restored playhead with no demuxer init data --
+			//   which ends in a full resource reload: the stream is canceled and
+			//   re-requested from bytes=0-, replaying the video from the start.
+			//   Chain data is already accelerated by our own persistent chunk
+			//   cache, so the browser-side cache only adds this failure mode.
+			const mediaResponse = await serveWeb3Result(result, mimeType, null);
+			mediaResponse.headers.set('accept-ranges', 'bytes');
+			mediaResponse.headers.set('cache-control', 'no-store');
+			return mediaResponse;
+		}
 	}
 	// Sniff the actual content: the mime type reported on-chain is optional
 	// (chunked storage frequently omits it), so content detection must
@@ -638,11 +726,39 @@ async function serveWeb3Request(w3url: web3Url, request?: Request, mediaRawReque
 	// is not recognized as a media element) get the plain bytes below: handing
 	// them an HTML document instead would break them.
 	if (isTopLevelNavigation && !isMediaElementRequest) {
-		const mediaMime = detectMediaMimeType(sniffedBytes);
+		let mediaMime = detectMediaMimeType(sniffedBytes);
+		// The magic sniff is the only signal that does not depend on the chain
+		// reporting a type, but it is not complete: a fragmented MP4 starts with
+		// a "styp" box instead of "ftyp", and MP4s may carry a leading "free"/
+		// "wide" box, so a correctly labelled file would miss the player page and
+		// be handed to the browser as a plain download. Trust a declared audio/
+		// video type as well -- but only for a successful response whose bytes
+		// are not recognisably a document (a chain answering 200 text/html or an
+		// SVG under a video mime must still be treated as a page).
+		if (mediaMime == null) {
+			const declaredMime = normalizeMimeType(mimeType);
+			const httpCode = result.httpCode == null ? 0 : result.httpCode;
+			const responseSucceeded = httpCode == 0 || httpCode == 200 || httpCode == 206;
+			if (responseSucceeded && (declaredMime.startsWith('video/') || declaredMime.startsWith('audio/'))
+					&& !looksLikeHTML(sniffed) && !looksLikeXMLDocument(sniffed)) {
+				mediaMime = declaredMime;
+			}
+		}
 		if (mediaMime != null) {
 			result.output.cancel().catch(() => {});
 			const requestedUrl = request != null ? request.url : chromeExtensionPrefix + w3url.toString();
-			const mediaUrl = requestedUrl + (requestedUrl.includes('?') ? '&' : '?') + mediaRawMarker;
+			// The marker is a query parameter, so it has to go in front of any
+			// fragment: appending it behind "#t=10" hides it from the service
+			// worker, which strips fragments before looking for the marker, and
+			// the media element's own re-request would then be sniffed into
+			// another player page. Media requests carry no fragment in
+			// practice, but a hand-written <video src> can.
+			const fragmentIndex = requestedUrl.indexOf('#');
+			const urlWithoutFragment = fragmentIndex == -1 ? requestedUrl : requestedUrl.substring(0, fragmentIndex);
+			const urlFragment = fragmentIndex == -1 ? '' : requestedUrl.substring(fragmentIndex);
+			const mediaUrl = urlWithoutFragment
+				+ (urlWithoutFragment.includes('?') ? '&' : '?') + mediaRawMarker
+				+ urlFragment;
 			return makeResponse(makeMediaPlayerPage(mediaMime, w3url.path, mediaUrl), 200, {
 				'content-type': 'text/html; charset=utf-8',
 				'cache-control': htmlCacheControl,
@@ -683,13 +799,43 @@ async function serveWeb3Request(w3url: web3Url, request?: Request, mediaRawReque
 	if (mimeType === null && looksLikeCSS(sniffed)) {
 		mimeType = 'text/css';
 	}
-	// No usable mime type: fall back to image magic numbers so top-level
-	// image navigations render inline instead of downloading as
-	// application/octet-stream.
+	// XML documents are a separate matter from HTML: they cannot be rewritten
+	// (no <base>, no injected init script -- those are HTML concepts), but the
+	// browser still renders them as a *document* when they are navigated to or
+	// embedded through <object>/<iframe>, and an SVG document can carry
+	// <script>. That script would run in the extension origin's realm, where
+	// chrome.storage is reachable, because the hardening init script is only
+	// injected into rewritten HTML. Such a document is therefore served with a
+	// sandboxing CSP: it still renders (styles and inline images included),
+	// but runs no script and holds an opaque origin.
+	if (looksLikeXMLDocument(sniffed) || declaresXmlDocument(mimeType)) {
+		// A sniffed SVG with no declared type would otherwise download as
+		// application/octet-stream; name it so it renders, under the CSP.
+		let xmlMimeType = mimeType;
+		const normalizedXmlMime = normalizeMimeType(xmlMimeType);
+		if (normalizedXmlMime == '' || normalizedXmlMime == 'application/octet-stream') {
+			xmlMimeType = sniffed.trimStart().toLowerCase().startsWith('<svg') ? 'image/svg+xml' : 'application/xml';
+		}
+		const xmlResponse = await serveWeb3Result(result, xmlMimeType, null);
+		xmlResponse.headers.set('content-security-policy', xmlDocumentCsp);
+		// Keep the browser from sniffing these bytes into another type.
+		xmlResponse.headers.set('x-content-type-options', 'nosniff');
+		return xmlResponse;
+	}
+	// No usable mime type: fall back to image and then audio/video magic
+	// numbers. Images so top-level image navigations render inline instead of
+	// downloading as application/octet-stream, and media so an in-page
+	// <video>/<audio> element (whose request carries no media signal -- see
+	// isRawMediaStream) still gets a type Chrome is willing to play.
 	if (mimeType === null || mimeType.startsWith('application/octet-stream')) {
 		const imageMime = detectImageMimeType(sniffedBytes);
 		if (imageMime != null) {
 			mimeType = imageMime;
+		} else {
+			const mediaMime = detectMediaMimeType(sniffedBytes);
+			if (mediaMime != null) {
+				mimeType = mediaMime;
+			}
 		}
 	}
 	return serveWeb3Result(result, mimeType, null);
@@ -773,12 +919,29 @@ async function serveHttpRequest(extReq: extRequest): Promise<Response> {
 		return makeResponse('', 204, preflightHeaders);
 	}
 	// Pass the original request through untouched (method, headers, body).
-	// Navigate-mode requests cannot be re-fetched as-is, so they are rebuilt
-	// as plain GETs.
+	// A navigate-mode Request cannot be handed to fetch() at all -- fetch
+	// throws a TypeError for mode "navigate" -- so it has to be rebuilt from
+	// its parts. That rebuild must keep the method and the body: turning a
+	// form POST navigation into a GET would silently drop the submission.
 	try {
-		const upstream = extReq.request != null && extReq.request.mode != 'navigate'
-			? await fetch(extReq.request)
-			: await fetch(extReq.url, {'method': 'GET', 'redirect': 'follow'});
+		let upstream: Response;
+		if (extReq.request == null) {
+			upstream = await fetch(extReq.url, {'method': 'GET', 'redirect': 'follow'});
+		} else if (extReq.request.mode != 'navigate') {
+			upstream = await fetch(extReq.request);
+		} else {
+			const navigateInit: RequestInit = {
+				'method': extReq.request.method,
+				'headers': extReq.request.headers,
+				'redirect': 'follow',
+				'credentials': 'include',
+			};
+			const navigateMethod = extReq.request.method.toUpperCase();
+			if (navigateMethod != 'GET' && navigateMethod != 'HEAD') {
+				navigateInit.body = await extReq.request.clone().arrayBuffer();
+			}
+			upstream = await fetch(extReq.url, navigateInit);
+		}
 		const headers = new Headers(upstream.headers);
 		if (fromExtension) {
 			headers.set('access-control-allow-origin', chromeExtensionOrigin);
@@ -947,16 +1110,6 @@ async function serveWeb3FaviconRequest(extReq: extRequest): Promise<Response> {
 	}
 }
 
-// Serves an extension request for the web3devnull:// URL scheme.
-async function serveWeb3DevNullRequest(extReq: extRequest): Promise<Response> {
-	const maybeMimeType = extReq.url.substring(web3DevNullScheme.length);
-	let headers: httpHeaders = {};
-	if (maybeMimeType !== '') {
-		headers['content-type'] = maybeMimeType;
-	}
-	return makeResponse('', 200, headers);
-}
-
 // Main request entry point.
 // Serves a request made to the extension service worker.
 async function handleRequest(request: Request): Promise<Response> {
@@ -978,8 +1131,6 @@ async function handleRequest(request: Request): Promise<Response> {
 		return serveWeb3ScriptInlineRequest(extReq);
 	} else if (url.startsWith(web3ScriptInitScheme)) {
 		return serveWeb3ScriptInitRequest(extReq);
-	} else if (url.startsWith(web3DevNullScheme)) {
-		return serveWeb3DevNullRequest(extReq);
 	} else if (url.startsWith(web3StylesheetScheme)) {
 		return serveWeb3StylesheetRequest(extReq);
 	} else if (url.startsWith(web3FaviconScheme)) {
@@ -1171,6 +1322,14 @@ export async function onExtensionInstall(ev: chromeInstallEvent) {
 }
 
 chrome.runtime.onInstalled.addListener(onExtensionInstall);
+
+// The toolbar button has no popup, so a click would otherwise do nothing.
+// Point it at the RPC configuration page, the extension's only user-facing
+// surface. Note that Chrome only raises this event when the action declares no
+// default_popup.
+chrome.action.onClicked.addListener(() => {
+	chrome.runtime.openOptionsPage();
+});
 
 if (developmentMode()) {
 	console.log('Initialized.');
