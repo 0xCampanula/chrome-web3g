@@ -99,7 +99,7 @@ class chainConfigs {
 			// Public providers render as a single dropdown: one active RPC per
 			// chain, picking an option replaces the configured endpoint. The
 			// leading empty option means "no endpoint selected".
-			let providerSelect = $('<select class="form-select form-select-sm provider-select" aria-label="RPC节点列表"/>');
+			let providerSelect = $('<select class="form-select form-select-sm provider-select" aria-label="RPC列表"/>');
 			let emptyOption = $('<option/>');
 			emptyOption.attr('value', '');
 			emptyOption.text('未选择');
@@ -240,6 +240,9 @@ class chainConfigs {
 		const chainID = parseInt(idInput.val().toString().trim(), 10);
 		const chainName = nameInput.val().toString().trim();
 		const rpcEndpoint = rpcInput.val().toString().trim();
+		if (rpcEndpoint !== '') {
+			await this.requestHostPermissions([rpcEndpoint]);
+		}
 		let chainConfig;
 		try {
 			chainConfig = await config.addCustomChain(chainID, chainName, rpcEndpoint === '' ? [] : [rpcEndpoint]);
@@ -305,6 +308,7 @@ class chainConfigs {
 					addProviderTextbox.select();
 				}
 			} else {
+				await this.requestHostPermissions([rpcEndpointURL]);
 				// Single-node serving: adding a custom RPC endpoint replaces the
 				// whole configured endpoint set with just the new one.
 				let chainConfig = await config.getChainConfig(parseInt(chainRow.attr('data-chain-id')));
@@ -340,13 +344,49 @@ class chainConfigs {
 		// Single-node serving: picking an endpoint replaces the whole
 		// configured endpoint set with just that one; the empty option clears
 		// the chain's selection entirely (no endpoint configured).
-		let chainConfig = await config.getChainConfig(parseInt(chainRow.attr('data-chain-id')));
 		const selectedUrl = (providerSelect.val() as string) || null;
+		// Ask for the endpoint's host permission while the change event still
+		// carries user activation.
+		if (selectedUrl !== null) {
+			await this.requestHostPermissions([selectedUrl]);
+		}
+		let chainConfig = await config.getChainConfig(parseInt(chainRow.attr('data-chain-id')));
 		chainConfig.setEndpoints(selectedUrl === null ? [] : [selectedUrl]);
 		await config.setChainConfig(chainConfig);
 		this.enqueueTask(async () => {
 			this.initializeDOMRow(chainRow);
 		});
+	}
+
+	// RPC requests made from the extension origin are subject to CORS unless
+	// the extension holds a host permission for the endpoint host: with the
+	// permission granted the browser skips the CORS check, which is the only
+	// way to use an endpoint that sends no Access-Control-Allow-Origin header.
+	// The request has to run inside a user gesture, so each action asks for the
+	// endpoints it is about to contact before it touches the network.
+	requestHostPermissions = async (endpointURLs: string[], useWildcard: boolean = false): Promise<void> => {
+		let origins: string[] = useWildcard ? ['http://*/*', 'https://*/*'] : [];
+		if (!useWildcard) {
+			for (const endpointURL of endpointURLs) {
+				try {
+					const origin = new URL(endpointURL).origin;
+					if (origin != 'null' && origins.indexOf(origin + '/*') == -1) {
+						origins.push(origin + '/*');
+					}
+				}
+				catch (e) {/** an unparseable endpoint cannot be granted: skip it */}
+			}
+		}
+		if (origins.length == 0) {
+			return;
+		}
+		try {
+			if (await chrome.permissions.contains({'origins': origins})) {
+				return;
+			}
+			await chrome.permissions.request({'origins': origins});
+		}
+		catch (e) {/** a denied or unavailable grant must not abort the action */}
 	}
 
 	// Measures RPC endpoint latency with a minimal eth_chainId JSON-RPC
@@ -443,6 +483,10 @@ class chainConfigs {
 		const originalText = button.text();
 		button.prop('disabled', true);
 		button.text('测速中...');
+		// The benchmark contacts every chain's endpoints, so ask for the broad
+		// grant once instead of listing hundreds of hosts in one prompt. Without
+		// it every endpoint that sends no CORS header fails (and logs) here.
+		await this.requestHostPermissions([], true);
 		try {
 			await this.runWithConcurrency(allChainRows, this.autoConfigConcurrency, (chainRow) => this.pickFastestEndpoint(chainRow));
 		} finally {

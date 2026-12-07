@@ -13,7 +13,6 @@ const optionsChainsBNB = require('./../options/chains/bnb.webp');
 const optionsChainsEthereum = require('./../options/chains/eth.webp');
 const optionsChainsFuji = require('./../options/chains/fuji.webp');
 const optionsChainsOPMainnet = require('./../options/chains/oeth.webp');
-const optionsChainsQuarkChain = require('./../options/chains/qkc.webp');
 const optionsChainsSepolia = require('./../options/chains/sep.webp');
 const optionsChainsGnosis = require('./../options/chains/gno.webp');
 const optionsChainsBase = require('./../options/chains/base.webp');
@@ -78,7 +77,6 @@ const assets: {[url: string]: assetEntry} = {
 	'options/chains/eth.webp':        {'data': stringToUint8(optionsChainsEthereum),    'mimeType': 'image/webp'},
 	'options/chains/fuji.webp':       {'data': stringToUint8(optionsChainsFuji),        'mimeType': 'image/webp'},
 	'options/chains/oeth.webp':       {'data': stringToUint8(optionsChainsOPMainnet),   'mimeType': 'image/webp'},
-	'options/chains/qkc.webp':        {'data': stringToUint8(optionsChainsQuarkChain),  'mimeType': 'image/webp'},
 	'options/chains/sep.webp':        {'data': stringToUint8(optionsChainsSepolia),     'mimeType': 'image/webp'},
 	'options/chains/gno.webp':        {'data': stringToUint8(optionsChainsGnosis),      'mimeType': 'image/webp'},
 	'options/chains/base.webp':       {'data': stringToUint8(optionsChainsBase),        'mimeType': 'image/webp'},

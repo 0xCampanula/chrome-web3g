@@ -1,6 +1,6 @@
 {
   "name": "chrome-web3",
-  "version": "0.4.2",
+  "version": "0.4.2-b",
   "description": "Access web3:// URLs.",
   "main": "index.js",
   "license": "MIT",

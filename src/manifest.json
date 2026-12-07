@@ -27,6 +27,10 @@
     "http://*.w3link.io/*",
     "https://*.w3link.io/*"
   ],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
   "web_accessible_resources": [
     {
       "resources": [

@@ -25,7 +25,6 @@ const criticalChainIDs: number[] = [
 	43114,    // Avalance C-Chain
 	43113,    // Avalanche Fuji Testnet
 	11155111, // Sepolia
-	100011,   // QuarkChain L2
 	100,      // Gnosis
 	8453,     // Base
 	169,      // Manta Pacific
@@ -53,6 +52,13 @@ const criticalChainIDs: number[] = [
 	1829,     // PlayBlock
 ];
 
+// Chains dropped from this extension even though the shared web3gprotocol
+// chain list still ships them. That list is also consumed by the CLI and the
+// SDK, so the removal stays scoped here instead of changing the dependency.
+const removedChainIDs: number[] = [
+	100011,   // QuarkChain L2
+];
+
 // Bundled icon file per chain short name (served by options-handler under
 // options/chains/). Chains without an entry show no icon.
 const chainIconFiles: {[shortName: string]: string} = {
@@ -64,7 +70,6 @@ const chainIconFiles: {[shortName: string]: string} = {
 	'fuji':   'fuji.webp',
 	'bnb':    'bnb.webp',
 	'bnbt':   'bnb.webp',
-	'qkc-l2': 'qkc.webp',
 	'gno':    'gno.webp',
 	'base':   'base.webp',
 	'mantle': 'mantle.webp',
@@ -90,6 +95,25 @@ const chainIconFiles: {[shortName: string]: string} = {
 	'funki': 'funki.png',
 	'cfx': 'cfx.png',
 	'playblock': 'playblock.png',
+};
+
+// Names shown on the options page, keyed by chain ID. The shared chain list
+// carries the full official names; these entries trim the redundant suffixes
+// ("Mainnet", "C-Chain") where the short form reads better. Chains without an
+// entry keep the name from the chain list untouched.
+const chainDisplayNames: {[chainID: number]: string} = {
+	43114:  'Avalanche',
+	43113:  'Avalanche Fuji',
+	169:    'Manta',
+	4326:   'MegaETH',
+	324:    'zkSync',
+	36900:  'ADI',
+	2020:   'Ronin',
+	1088:   'Metis',
+	3344:   'Pentagon',
+	97741:  'Pepe Unchained',
+	1890:   'Lightlink Phoenix',
+	660279: 'Xai',
 };
 
 interface ChainConfigData {
@@ -146,7 +170,7 @@ export class ChainConfig {
 
 	constructor(configData: ChainConfigData, defaultData: DefaultChainData, defaultEndpoints: string[]) {
 		this.ChainID = configData.ChainID;
-		this.ChainName = defaultData.name;
+		this.ChainName = chainDisplayNames[this.ChainID] || defaultData.name;
 		this.ShortName = defaultData.shortName;
 		this.Configured = configData.Configured;
 		this.Custom = false;
@@ -272,7 +296,8 @@ export class Config {
 		this.hasOpenedOptionsPageData = conf.HasOpenedOptionsPage === true;
 		let chainConfigs: ChainConfig[] = [];
 		let chainConfigsByID: ChainConfigMapping = {};
-		const defaultChains: DefaultChainData[] = getDefaultChainList();
+		const defaultChains: DefaultChainData[] = getDefaultChainList()
+			.filter((defaultChain: DefaultChainData) => !removedChainIDs.includes(defaultChain.id));
 		const defaultChainIDs = new Set<number>();
 		for (let defaultChain of defaultChains) {
 			defaultChainIDs.add(defaultChain.id);
