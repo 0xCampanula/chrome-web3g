@@ -101,8 +101,24 @@ export function getDeclarativeNetRequestRules(): chrome.declarativeNetRequest.Ru
 		// https://0x79a7...243.w3eth.io/render/78/0 -> web3://0x79a7...243/render/78/0
 		// Higher priority than the rule above, which would otherwise append
 		// ".eth" to the address and turn it into an unresolvable hostname.
+		//
+		// The address is matched as "0x" + one-or-more hex digits rather than
+		// the exact "0x" + 40 hex digits it really is: Chrome compiles every
+		// regexFilter with RE2 and rejects one whose compiled form exceeds a
+		// 2KB memory limit, and ANY bounded repetition of a character class
+		// ("{40}", "{20}{20}", "{1,40}", even with case-insensitive matching)
+		// blows that limit. Because updateDynamicRules() is atomic, a single
+		// rejected rule leaves the whole rule set unregistered -- which
+		// silently disabled every gateway rewrite (images and other
+		// subresources then fell through to real DNS, while top-level
+		// navigations kept working through webNavigation). An unbounded "+"
+		// compiles to a tiny automaton and is the only form that is accepted.
+		// The gateway only ever publishes full addresses here, so the looser
+		// match costs nothing in practice; convertWeb3HttpsUrl() below still
+		// requires exactly 40 digits before treating a label as an address, so
+		// a short "0xabc" label keeps going through the name form there.
 		redirectRule(1009, 2,
-			'^https?://(0x[0-9a-fA-F]{40})\\.w3eth\\.io(?::\\d+)?(|[/?#].*)$',
+			'^https?://(0x[0-9a-fA-F]+)\\.w3eth\\.io(?::\\d+)?(|[/?#].*)$',
 			chromeExtensionPrefix + web3Scheme + '\\1\\2'),
 		// *.w3link.io all-chains gateway, numeric chain ID label:
 		// https://name.<chainId>.w3link.io/path -> web3://name.<chainId>/path
